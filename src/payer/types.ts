@@ -76,6 +76,25 @@ export interface AccessEntry {
   reused?: boolean; // signed for an earlier answer; the passages were kept and not requested again
 }
 
+/** A citation of a sentence that was not published: which passage, and how the checks went. Never the passage's text. */
+export interface LeftOutCitation {
+  publisher: string;
+  slug: string;
+  sourceId: Hex;
+  index: number;
+  proofOk: boolean;
+  quoteOk: boolean;
+  supportOk: boolean;
+  supportBy: string;
+}
+
+export interface LeftOut {
+  /** The sentence, kept only when it shares no wording with any passage the agent was served. */
+  text?: string;
+  reason: string;
+  citations: LeftOutCitation[];
+}
+
 export interface AnswerRecord {
   id: Hex;
   question: string;
@@ -87,6 +106,8 @@ export interface AnswerRecord {
   citations: CheckedCitation[];
   charges: SourceCharge[];
   access?: AccessEntry[]; // absent on answers recorded before receipts existed
+  /** Sentences the model wrote that were not published, with the reason and the checks of their citations. */
+  leftOut?: LeftOut[];
   total: bigint;
   payer: Hex;
 }

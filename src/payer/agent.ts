@@ -15,8 +15,8 @@ import { JsonStore } from "../shared/store.ts";
 import { keepVerified, newReceiptNonce, normalizeIndexes, receiptDigest, signReceipt, type ReceiptFields, type ServedPassage } from "../shared/receipt.ts";
 import { canonical, relevance } from "../shared/text.ts";
 import { draftAnswer } from "./generate.ts";
-import type { AccessEntry, AnswerRecord, Candidate, SourceCharge } from "./types.ts";
-import { billableBySource, checkCitations } from "./verify.ts";
+import type { AccessEntry, AnswerRecord, Candidate, Draft, SourceCharge } from "./types.ts";
+import { billableBySource, checkCitations, publishable, type ServedText } from "./verify.ts";
 
 export interface PublisherRef {
   sourceId: Hex;
@@ -131,7 +131,7 @@ async function fetchPassages(question: string, p: PublisherRef): Promise<{ serve
   return { served, access };
 }
 
-async function gather(question: string, publishers: PublisherRef[]): Promise<{ candidates: Candidate[]; access: AccessEntry[] }> {
+async function gather(question: string, publishers: PublisherRef[]): Promise<{ candidates: Candidate[]; served: ServedText[]; access: AccessEntry[] }> {
   const results = await Promise.all(publishers.map(async (p) => ({ p, ...(await fetchPassages(question, p).catch(() => ({ served: [] as Served[], access: [] as AccessEntry[] }))) })));
   // rank with the payer's own scorer so publishers cannot inflate their relevance
   const pool = results.flatMap(({ p, served }) => served.map((x) => ({ p, x })));
@@ -153,43 +153,63 @@ async function gather(question: string, publishers: PublisherRef[]): Promise<{ c
     score,
     pricePerCitation: p.onChain.pricePerCitation,
   }));
-  return { candidates, access: results.flatMap((r) => r.access) };
+  // everything that was received, not only what the model is shown: nothing of it may be published unpaid
+  const served = pool.map(({ p, x }) => ({ sourceId: p.sourceId, index: x.index, publisher: p.name, text: canonical(x.text) }));
+  return { candidates, served, access: results.flatMap((r) => r.access) };
 }
 
 /** Answers a question and records the proven citations on-chain. */
-export async function ask(question: string): Promise<AnswerRecord> {
+/** `opts.draft` replaces the model's draft (used by tests to exercise what happens to a draft that should not be published as it is). */
+export async function ask(question: string, opts: { draft?: (candidates: Candidate[]) => Draft } = {}): Promise<AnswerRecord> {
   const q = canonical(question);
   if (q.length < 2) throw new Error("question is empty");
   const publishers = await discoverPublishers();
-  const { candidates, access } = await gather(q, publishers);
-  const draft = await draftAnswer(q, candidates);
+  const { candidates, served, access } = await gather(q, publishers);
+  const draft = opts.draft ? opts.draft(candidates) : await draftAnswer(q, candidates);
   const roots = new Map(publishers.map((p) => [p.sourceId, p.onChain.contentRoot] as const));
-  const citations = await checkCitations(draft, candidates, roots);
+  const checked = await checkCitations(draft, candidates, roots);
+  // nothing is published that uses a publisher's text without paying for it
+  const kept = publishable(draft, checked, served);
+  const citations = kept.citations;
+  const leftOut = kept.leftOut;
+  const sentences = kept.sentences.length ? kept.sentences : [{ text: "등록된 출처로 근거를 확인할 수 있는 답을 쓰지 못했습니다.", cites: [] }];
   // The ledger gives an answer id to whoever records under it first. If someone else already holds this id
   // (it can be computed by anyone who sees the answer), the time is advanced until the id is free or ours.
   let createdAt = new Date().toISOString();
-  let id = answerIdOf(q, draft.sentences, createdAt);
+  let id = answerIdOf(q, sentences, createdAt);
   for (let k = 0; k < 3; k++) {
     const holder = await answerPayerOf(id).catch(() => undefined);
     if (!holder || holder.toLowerCase() === payerAddress().toLowerCase()) break;
     createdAt = new Date(Date.parse(createdAt) + 1).toISOString();
-    id = answerIdOf(q, draft.sentences, createdAt);
+    id = answerIdOf(q, sentences, createdAt);
   }
 
   const charges: SourceCharge[] = [];
   for (const [sourceId, cites] of billableBySource(citations)) {
     const pub = publishers.find((p) => p.sourceId === sourceId)!;
     const charge: SourceCharge = { slug: pub.slug, publisher: pub.name, sourceId, indexes: cites.map((c) => c.index), count: cites.length, pricePerCitation: pub.onChain.pricePerCitation, amount: BigInt(cites.length) * pub.onChain.pricePerCitation };
+    const byIndex = new Map(candidates.filter((c) => c.sourceId === sourceId).map((c) => [c.index, c]));
+    const args = cites.map((c) => ({ index: c.index, textHash: keccak256(stringToBytes(c.passage)), proof: byIndex.get(c.index)!.proof }));
     try {
-      const byIndex = new Map(candidates.filter((c) => c.sourceId === sourceId).map((c) => [c.index, c]));
-      charge.recordTx = await withLedgerLock(() => recordCitations(account(), id, sourceId, cites.map((c) => ({ index: c.index, textHash: keccak256(stringToBytes(c.passage)), proof: byIndex.get(c.index)!.proof })), pub.onChain.pricePerCitation, pub.onChain.version));
-    } catch (e) {
-      charge.error = (e as Error).message.split("\n")[0];
+      charge.recordTx = await withLedgerLock(() => recordCitations(account(), id, sourceId, args, pub.onChain.pricePerCitation, pub.onChain.version));
+    } catch (first) {
+      // the usual cause is terms that changed since they were read: read them again and try once more at the new terms
+      try {
+        const now = await getSource(sourceId);
+        if (!now?.active || now.contentRoot !== pub.onChain.contentRoot) throw first; // other content: these proofs are not for it
+        // a price that went up is accepted only within the agent's own ceiling; the expected-price check exists so that it is never accepted blindly
+        if (now.pricePerCitation > pub.onChain.pricePerCitation && now.pricePerCitation > settings.maxPricePerCitation()) throw new Error(`the publisher raised its price to ${now.pricePerCitation} units per citation, above this agent's ceiling`);
+        charge.pricePerCitation = now.pricePerCitation;
+        charge.amount = BigInt(cites.length) * now.pricePerCitation;
+        charge.recordTx = await withLedgerLock(() => recordCitations(account(), id, sourceId, args, now.pricePerCitation, now.version));
+      } catch (e) {
+        charge.error = (e as Error).message.split("\n")[0];
+      }
     }
     charges.push(charge);
   }
 
-  const record: AnswerRecord = { id, question: q, createdAt, mode: draft.mode, model: draft.model, note: draft.note, sentences: draft.sentences, citations, charges, access, total: charges.filter((c) => c.recordTx).reduce((s, c) => s + c.amount, 0n), payer: payerAddress() };
+  const record: AnswerRecord = { id, question: q, createdAt, mode: draft.mode, model: draft.model, note: draft.note, sentences, citations, leftOut: leftOut.length ? leftOut : undefined, charges, access, total: charges.filter((c) => c.recordTx).reduce((s, c) => s + c.amount, 0n), payer: payerAddress() };
   answers.update((s) => void s.list.unshift(record));
   return record;
 }

@@ -33,7 +33,7 @@ Footnote makes the citation the unit of payment.
 
 1. A publisher registers the Merkle root of its passages, a price per citation and a payout address on the FootnoteLedger contract on HSK Chain.
 2. The answering agent asks publishers where their relevant passages are, signs a receipt naming exactly the passages it wants, and only then receives the text with Merkle proofs. It writes an answer in which each sentence cites the passage it relies on, quoting the exact words.
-3. A citation is charged only if three checks pass: the passage is provably in the registered content, the quote is word for word, and the passage supports the sentence (two judge models must agree).
+3. A citation is charged only if three checks pass: the passage is provably in the registered content, the quote is word for word, and the passage supports the sentence (two judge models must agree). A sentence whose citations fail, or that repeats a passage the agent is not paying for, is left out of the published answer.
 4. The agent records the proven citations on-chain. The contract verifies the proofs again, counts each passage once per answer at the price the agent saw, and adds to the agent's tab for that publisher.
 5. The tab is settled through HSP in three steps with a person in between, as the gateway asks. Prepare: the publisher's agent states its terms as an HSP order (`create_order`); the answering agent reads it back (`get_order`), compares payee, amount and token with the ledger, locks a quote (`prepare_payment`) and checks the data to sign field by field. Approve: the operator sees recipient, payer and exact amount; only then does the agent sign and call `finalize_payment`. Submit: the operator approves again and the gateway executes (`submit_payment`, `query_payment`).
 6. The agent finds the transfer on-chain, reports it on the ledger, and the publisher's agent confirms after finding the transfer itself. A report that matches no payment is rejected and the amount stays owed.
@@ -57,7 +57,7 @@ Designed with Google's Elephant-Goldfish Model: design documents first, reviewed
 
 ### Status
 
-Contract deployed, whole flow running on HSK Chain testnet; 15 contract tests and 66 TypeScript tests, including end-to-end tests on a local chain. Payments go through the real HSP QA gateway under the merchant name `Footnote`; the first one is Sepolia transaction `0x547b7fd5419f25f817957d3fcf3e1f313ef13df22295198825159cc3b27d42e0` (`attribution_verified: true`), reported and confirmed on the ledger on HSK Chain testnet.
+Contract deployed, whole flow running on HSK Chain testnet; 15 contract tests and 70 TypeScript tests, including end-to-end tests on a local chain. Payments go through the real HSP QA gateway under the merchant name `Footnote`; the first one is Sepolia transaction `0x547b7fd5419f25f817957d3fcf3e1f313ef13df22295198825159cc3b27d42e0` (`attribution_verified: true`), reported and confirmed on the ledger on HSK Chain testnet.
 
 ### Team
 

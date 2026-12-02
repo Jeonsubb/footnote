@@ -84,6 +84,7 @@ function intentCard(i) {
 
 function answerHtml(a, { full = false } = {}) {
   const notes = [];
+  const recorded = new Set(a.charges.filter((c) => c.recordTx).map((c) => c.sourceId)); // sources whose citations are on the ledger
   const body = a.sentences
     .map((s, i) => {
       const marks = a.citations
@@ -108,13 +109,24 @@ function answerHtml(a, { full = false } = {}) {
             ${chk(c.proofOk, "in the content registered on-chain")}
             ${chk(c.quoteOk, "quoted word for word")}
             ${chk(c.supportOk, "supports the sentence")}
-            <span class="chk ${c.billable ? "ok" : "no"}">${c.billable ? "paid citation" : "not charged"}</span>
+            <span class="chk ${c.billable && recorded.has(c.sourceId) ? "ok" : "no"}">${c.billable ? (recorded.has(c.sourceId) ? "paid citation" : "recording on the ledger failed") : "not charged"}</span>
           </div>
           ${full ? `<div class="small" style="margin-top:6px">support check: ${esc(c.supportBy || "not run")}${c.reason ? `, ${esc(c.reason)}` : ""}</div>` : ""}
         </div>
       </li>`,
     )
     .join("");
+  // sentences the model wrote that were not published: the reason, and how the checks of their citations went.
+  // A left-out sentence is shown only when it carries none of a publisher's wording.
+  const leftOut = (a.leftOut ?? []).length
+    ? `<div style="margin:14px 0 0;padding-top:12px;border-top:1px solid var(--line)"><div class="small" style="margin-bottom:6px">Left out of the answer (${plural(a.leftOut.length, "sentence")}): the agent does not publish a sentence it would not be paying for.</div>${a.leftOut
+        .map(
+          (l) => `<div style="margin:0 0 10px"><div class="small" style="color:var(--sub)">${l.text ? `<s>${esc(l.text)}</s>` : "(sentence not shown: it carries a publisher's wording)"}</div><div class="small">Reason: ${esc(l.reason)}.</div>${(l.citations ?? [])
+            .map((c) => `<div class="checks" style="margin-top:4px"><span class="small">${esc(c.publisher)} #${c.index}</span> ${chk(c.proofOk, "in the content registered on-chain")} ${chk(c.quoteOk, "quoted word for word")} ${chk(c.supportOk, "supports the sentence")}</div>`)
+            .join("")}</div>`,
+        )
+        .join("")}</div>`
+    : "";
   const charges = a.charges.length
     ? `<table style="margin-top:14px"><thead><tr><th>Owed for this answer</th><th class="num">Citations</th><th class="num">Price</th><th class="num">Amount</th><th>Recorded on HSK Chain</th></tr></thead><tbody>
         ${a.charges.map((c) => `<tr><td>${esc(c.publisher)}</td><td class="num">${c.count}</td><td class="num">${usd(c.pricePerCitation)}</td><td class="num">${usd(c.amount)}</td><td>${c.recordTx ? tx(c.recordTx) : `<span class="tag no">failed</span> <span class="small">${esc(c.error)}</span>`}</td></tr>`).join("")}
@@ -125,6 +137,7 @@ function answerHtml(a, { full = false } = {}) {
       <p class="q">${esc(a.question)}</p>
       ${body}
       <ol class="notes">${noteList}</ol>
+      ${leftOut}
       ${charges}
       ${full && (a.access ?? []).length ? `<p class="small" style="margin:12px 0 0">Before reading, the agent signed a receipt for the passages it asked for: ${a.access.map((x) => `${plural(x.indexes.length, "passage")} from ${esc(x.publisher)}${x.status === "failed" ? " (signed, not delivered)" : x.reused ? " (signed for an earlier answer)" : ""}`).join(", ")}.</p>` : ""}
       <p class="small" style="margin:12px 0 0">${when(a.createdAt)} · ${mode} · ${full ? `answer id <span class="mono">${short(a.id)}</span>` : `<a href="#/a/${a.id}">receipt</a>`}</p>

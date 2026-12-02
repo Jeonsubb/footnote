@@ -70,7 +70,7 @@ A citation is charged only when all three checks pass:
 2. **Quoted word for word.** The quoted words appear verbatim in that passage.
 3. **Supports the sentence.** Two judge models must both agree that the passage backs the sentence. Without a model key the check falls back to lexical overlap, and the receipt says so.
 
-A passage is counted once per answer, at the price the agent saw (the contract reverts if the publisher changed it in between). The contract keeps a tab per (paying agent, publisher): `due`, `reported`, `paid`.
+A sentence whose citations do not hold up is left out of the published answer, and so is any sentence that repeats a passage the agent is not paying for; what was left out, and why, stays on the answer's page. A passage is counted once per answer, at the price the agent saw (the contract reverts if the publisher changed it in between). The contract keeps a tab per (paying agent, publisher): `due`, `reported`, `paid`.
 
 ### Paying, with a person in between
 
@@ -147,7 +147,7 @@ HSP_MODE=real npm run hsp:probe   # lists the gateway's tools, schemas and chain
 ## Tests
 
 ```sh
-npm test                 # 66 tests; 32 of them run the whole flow on a local anvil chain
+npm test                 # 70 tests; 33 of them run the whole flow on a local anvil chain
 npm run test:contracts   # 15 Foundry tests (needs: cd contracts && forge install foundry-rs/forge-std --no-git)
 ```
 
@@ -157,7 +157,7 @@ The local end-to-end tests deploy both contracts, register the publishers, answe
 
 ## How it was reviewed
 
-Changes after the first build were designed in [docs/designs/](docs/designs/) before they were coded, following Google's [Elephant-Goldfish Model](https://github.com/google/elephant-goldfish-model): the session holding the project context drafts the design, and fresh sessions with no context review the document and the code it references. The payment design went through two rounds (both "no-go" before fixes) and two code reviews after implementation; the receipts design went through one round and one code review; the changes after the first real payment were reviewed as code. The seven records, with what was changed because of each finding and what was left open, are in [docs/designs/reviews/](docs/designs/reviews/). Among the things the reviewers caught: anyone could register a source and get paid by the public demo; two clicks could put two signed authorizations out for one debt; an early rejection by the publisher forced a second payment; a payment id could be used up by a stranger on the ledger; forty seconds of RPC trouble could turn a real payment into a dispute whose dismissal paid the debt again; strangers could push a payer's receipts out of a publisher's store.
+Changes after the first build were designed in [docs/designs/](docs/designs/) before they were coded, following Google's [Elephant-Goldfish Model](https://github.com/google/elephant-goldfish-model): the session holding the project context drafts the design, and fresh sessions with no context review the document and the code it references. The payment design went through two rounds (both "no-go" before fixes) and two code reviews after implementation; the receipts design went through one round and one code review; the changes after the first real payment were reviewed as code, twice. The eight records, with what was changed because of each finding and what was left open, are in [docs/designs/reviews/](docs/designs/reviews/). Among the things the reviewers caught: anyone could register a source and get paid by the public demo; two clicks could put two signed authorizations out for one debt; an early rejection by the publisher forced a second payment; a payment id could be used up by a stranger on the ledger; forty seconds of RPC trouble could turn a real payment into a dispute whose dismissal paid the debt again; strangers could push a payer's receipts out of a publisher's store; a sentence whose citation failed was still published, unpaid.
 
 ## Layout
 
@@ -180,7 +180,7 @@ ops/               nginx and systemd files for the demo server
 
 - The support check is only as good as the judges. Requiring two models to agree lowers false charges; it does not remove them.
 - A receipt proves what a key asked a publisher for. It does not stop a payer from reading the same text elsewhere or fetching with another key; the audit then shows text reproduced without a receipt.
-- The audit catches text that is reproduced closely, not a paraphrase that was used and not cited.
+- The audit and the agent's own check before publishing catch text that is repeated closely (a changed ending or a swapped word still counts). An idea taken and put in other words is not caught. The agent can only check itself against passages it was served.
 - Amounts are small, so they accumulate on a tab and are paid in one HSP payment per publisher. Only EIP-3009 tokens with 6 decimals are supported.
 - There is no dispute process beyond what the ledger records: reject, re-pay, or the publisher taking a rejection back.
 - The gateway converts the USD price to the token at its own rate, so the signed token amount can be slightly above the debt (60013 units for 0.06 USD in the first payment). The agent accepts a bounded amount above the debt and credits the ledger with the debt.

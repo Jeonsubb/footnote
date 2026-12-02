@@ -461,7 +461,8 @@ const GATEWAY_FINAL = ["payment-finalized", "payment-failed"];
 async function askGateway(i: PaymentIntent) {
   let refusal: number | undefined;
   const pay = await hsp.queryPayment({ flowId: i.flowId, merchantName: settings.merchantName() }).catch((e) => {
-    if (e instanceof McpError) refusal = e.code;
+    // an answer from the gateway that is an error counts as a refusal (code -1 when it gave none); a network failure does not
+    if (e instanceof McpError && (e.code !== undefined || (e.status === undefined && !/^cannot reach|empty reply/.test(e.message)))) refusal = e.code ?? -1;
     return undefined;
   });
   const now = new Date().toISOString();

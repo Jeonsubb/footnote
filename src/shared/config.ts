@@ -87,6 +87,8 @@ export const settings = {
   maxPerSettlement: () => BigInt(env("PAYER_MAX_PER_SETTLEMENT", "2000000")),
   maxPerDay: () => BigInt(env("PAYER_MAX_PER_DAY", "10000000")),
   minSettlement: () => BigInt(env("PAYER_MIN_SETTLEMENT", "10000")),
+  /** Highest price per citation the agent accepts when a publisher's price changed between reading and recording. */
+  maxPricePerCitation: () => BigInt(envInt("PAYER_MAX_PRICE_PER_CITATION", 50_000, 0)),
   /** Longest an authorization may stay valid, in seconds. A longer one is not signed. */
   maxAuthValidity: () => Number(env("PAYER_MAX_AUTH_VALIDITY_S", "3600")),
   /** Sources the payer will fetch from, cite and pay. Anything else on the ledger is ignored. */

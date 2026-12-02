@@ -1020,3 +1020,53 @@ test("settings that must be whole numbers are refused when they are not", async 
   delete process.env.FN_TEST_INT;
   assert.equal(envInt("FN_TEST_INT", 7, 1), 7);
 });
+
+test("a draft that uses unpaid text is published without it, and the publisher's audit of the result finds nothing unrecorded", { skip }, async () => {
+  const { agent } = await mods();
+  const question = "최소공배수를 구할 때 오버플로는 어떻게 피하나요?";
+  let shown: { pid: string; slug: string; index: number; text: string }[] = [];
+  const a = await agent.ask(question, {
+    draft: (candidates) => {
+      shown = candidates;
+      const [one, two, three] = candidates.filter((c) => c.text.length >= 30 && c.text.length <= 200);
+      assert.ok(one && two && three, "three usable passages were served");
+      const soften = (t: string) => t.replace(/다\.?$/u, "습니다."); // the model changes an ending
+      return {
+        mode: "llm" as const,
+        model: "test-draft",
+        sentences: [
+          { text: soften(one!.text), cites: [{ pid: one!.pid, quote: one!.text.slice(0, 12) }] }, // cited, quote word for word: paid
+          { text: soften(two!.text), cites: [{ pid: two!.pid, quote: "이 문장은 원문에 없는 인용입니다" }] }, // cited with a made-up quote: fails
+          { text: soften(three!.text), cites: [] }, // copied without citing
+          { text: "정리하면 계산 순서와 자료형을 함께 봐야 합니다.", cites: [] }, // its own words
+        ],
+      };
+    },
+  });
+  const [one, two, three] = shown.filter((c) => c.text.length >= 30 && c.text.length <= 200);
+  assert.equal(a.sentences.length, 2, "the paid sentence and the agent's own");
+  assert.equal(a.citations.length, 1);
+  assert.equal(a.citations[0]!.index, one!.index);
+  assert.deepEqual((a.leftOut ?? []).map((l) => l.reason.replace(/ of [^,]+, which.*/, "")), ["none of its citations held up", `it repeats passage #${three!.index}`]);
+  assert.ok((a.leftOut ?? []).every((l) => l.text === undefined), "copies of publishers' text are not kept");
+  const stored = JSON.stringify(agent.getAnswer(a.id), (_k, v) => (typeof v === "bigint" ? v.toString() : v));
+  assert.ok(!stored.includes(two!.text.slice(0, 15)) && !stored.includes(three!.text.slice(0, 15)), "the unpaid passages' text is nowhere in the stored answer");
+  assert.ok(a.charges.length === 1 && a.charges[0]!.recordTx, "the one paid passage is recorded");
+  // the publisher, from the published answer alone, arrives at the same id and finds everything it sees repeated recorded
+  const audits = (await agent.auditAnswer(a.id)) as any[];
+  for (const r of audits) {
+    assert.equal(r.basis, "ledger");
+    assert.equal(r.answerIdMatches, true);
+    assert.equal(r.ok, true, `${r.slug}: ${JSON.stringify(r.unrecorded)}`);
+  }
+  const mine = audits.find((r) => r.slug === one!.slug)!;
+  assert.ok(mine.reproduced.includes(one!.index), "the changed ending did not hide the repeated passage from the audit");
+  assert.equal(mine.recordedByPublisher, mine.reproduced.length);
+  // and had the copied sentence been published, the same audit would have caught it
+  const pubs = await agent.discoverPublishers();
+  const pub = pubs.find((p) => p.slug === three!.slug)!;
+  const res = await fetch(`${pub.base}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ answer: { question, sentences: [{ text: three!.text.replace(/다\.?$/u, "습니다."), cites: [] }], createdAt: a.createdAt } }) });
+  const flagged = (await res.json()) as any;
+  assert.ok(flagged.reproduced.includes(three!.index));
+  assert.equal(flagged.ok, false);
+});

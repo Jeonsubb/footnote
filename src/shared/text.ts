@@ -144,3 +144,68 @@ export function relevance(query: string, texts: string[]): { scores: number[]; w
   });
   return { scores, weights, sets };
 }
+
+/**
+ * A text reduced to what counts when looking for repeated wording: compatibility forms folded
+ * (full-width letters, composed and decomposed Korean), lower case, and everything that is not a
+ * letter or a digit removed (spaces, punctuation, symbols, invisible format characters).
+ */
+export const strip = (text: string): string => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+
+const RUN = 8; // shortest common run of stripped characters that counts as shared wording
+/** Shortest passage, in characters, that is looked for in an answer; and in stripped characters. */
+export const MIN_REUSE_CHARS = 20;
+const MIN_REUSE_STRIPPED = 12;
+
+/** The sentences of an answer prepared for looking passages up in them: joined without gaps, with every run of RUN characters. */
+export interface TextIndex {
+  joined: string;
+  runs: Set<string>;
+}
+
+export function indexText(sentences: string[]): TextIndex {
+  const joined = sentences.map(strip).join("");
+  const runs = new Set<string>();
+  for (let i = 0; i + RUN <= joined.length; i++) runs.add(joined.slice(i, i + RUN));
+  return { joined, runs };
+}
+
+/** How much of a passage is found in a text: word for word, the share of it covered by common runs, and the longest covered stretch. */
+export function coverage(passage: string, text: TextIndex): { verbatim: boolean; share: number; longest: number } {
+  const p = strip(passage);
+  if (p.length < RUN) return { verbatim: false, share: 0, longest: 0 };
+  const covered = new Uint8Array(p.length);
+  for (let i = 0; i + RUN <= p.length; i++) if (text.runs.has(p.slice(i, i + RUN))) covered.fill(1, i, i + RUN);
+  let total = 0;
+  let longest = 0;
+  let stretch = 0;
+  for (const c of covered) {
+    total += c;
+    stretch = c ? stretch + 1 : 0;
+    if (stretch > longest) longest = stretch;
+  }
+  return { verbatim: text.joined.includes(p), share: total / p.length, longest };
+}
+
+/**
+ * Whether an answer repeats a passage. The answer's sentences are taken together, so a passage
+ * split over two sentences is found too. A passage counts as repeated when it appears word for
+ * word, when common runs of at least eight characters cover 60% of it, or when at least twenty
+ * consecutive characters of it appear. Spaces, punctuation and letter forms do not matter. A
+ * changed ending or a swapped word still counts; the same idea in other words does not, and
+ * neither does sharing a few terms. Passages under 20 characters (12 without spaces and
+ * punctuation) are not looked for.
+ *
+ * The payer runs this before it publishes an answer and a publisher runs it when it audits one,
+ * with the same inputs, so both mean the same thing by "repeats".
+ */
+export function reproduces(passage: string, text: string[] | TextIndex): boolean {
+  if (canonical(passage).length < MIN_REUSE_CHARS || strip(passage).length < MIN_REUSE_STRIPPED) return false;
+  const c = coverage(passage, Array.isArray(text) ? indexText(text) : text);
+  return c.verbatim || c.share >= 0.6 || c.longest >= 20;
+}
+
+/** Whether a single sentence shares wording (a run of at least eight characters) with a passage. */
+export function sharesWording(passage: string, sentence: string): boolean {
+  return coverage(passage, indexText([sentence])).longest >= RUN;
+}

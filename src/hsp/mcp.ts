@@ -82,7 +82,11 @@ export class McpClient {
     const env = payload && typeof payload === "object" ? (payload as { code?: unknown; msg?: unknown }) : undefined;
     const code = typeof env?.code === "number" ? env.code : undefined;
     if (code !== undefined && code !== 0) throw new McpError(`${name} failed (${code}): ${String(env?.msg ?? "")}`.trim(), payload, undefined, code);
-    if (res.isError) throw new McpError(`${name} failed: ${text || JSON.stringify(payload)}`.slice(0, 400), payload);
+    if (res.isError) {
+      // the live gateway reports some refusals as a tool error whose text is "gateway code 30001: ..."; the code is taken from it
+      const inText = /gateway code (\d{3,6})\b/.exec(text)?.[1];
+      throw new McpError(`${name} failed: ${text || JSON.stringify(payload)}`.slice(0, 400), payload, undefined, inText ? Number(inText) : undefined);
+    }
     return payload as T;
   }
 

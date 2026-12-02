@@ -37,6 +37,7 @@ before(() => {
     }
     calls.push({ name: msg.params!.name, args: msg.params!.arguments });
     const body = nextReply[msg.params!.name] ?? { code: 0, msg: "success", data: {} };
+    if (typeof body === "string") return reply({ isError: true, content: [{ type: "text", text: body }] }); // a tool error with plain text
     return reply({ content: [{ type: "text", text: JSON.stringify(body) }] });
   });
   server = serve({ fetch: app.fetch, port: PORT, hostname: "127.0.0.1" });
@@ -187,4 +188,17 @@ test("the first real quote and status replies are read correctly", async () => {
   assert.equal((quote.handoff.payment_payload as { payload: { signature: string } }).payload.signature, "", "the recorded quote is unsigned");
   const paid = await hsp.queryPayment({ flowId: "F", merchantName: "Footnote" });
   assert.deepEqual({ status: paid.status, phase: paid.phase, attributed: paid.attributionVerified, tx: paid.txHash, network: paid.network, payTo: paid.payTo, payer: paid.payer }, { status: "payment-included", phase: "included", attributed: true, tx: "0x547b7fd5419f25f817957d3fcf3e1f313ef13df22295198825159cc3b27d42e0", network: "sepolia", payTo: "0xCEAb8bc111e12EcBB8d933d6B1683C70e8bBbd80", payer: "0x6C239E20153F7c3EE8E1a139511B25Ff4DcCbF28" });
+});
+
+test("a refusal the live gateway sends as a tool error with text still yields its code", async () => {
+  const { McpError } = await import("../src/hsp/mcp.ts");
+  const hsp = new HspClient(`http://127.0.0.1:${PORT}/`);
+  // seen on the QA gateway for a payment some fifteen minutes after it was reported safe
+  nextReply = { query_payment: "gateway code 30001: payment invalid" };
+  await assert.rejects(
+    () => hsp.queryPayment({ flowId: "F", merchantName: "Team" }),
+    (e: unknown) => e instanceof McpError && e.code === 30001 && /payment invalid/.test(e.message),
+  );
+  nextReply = { query_payment: "something else went wrong" };
+  await assert.rejects(() => hsp.queryPayment({ flowId: "F", merchantName: "Team" }), (e: unknown) => e instanceof McpError && e.code === undefined);
 });

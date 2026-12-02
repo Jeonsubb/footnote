@@ -30,7 +30,7 @@ export async function draftAnswer(question: string, candidates: Candidate[]): Pr
     }
     const sentences: DraftSentence[] = (parsed.sentences ?? [])
       .filter((s) => typeof s.text === "string" && s.text.trim())
-      .map((s) => ({ text: canonical(s.text!), cites: (s.cites ?? []).filter((c) => c.p && c.quote).map((c) => ({ pid: String(c.p), quote: String(c.quote) })) }));
+      .map((s) => ({ text: canonical(s.text!), cites: (s.cites ?? []).filter((c) => c.p).map((c) => ({ pid: String(c.p), quote: String(c.quote ?? "") })) }));
     if (sentences.length === 0) throw new Error("model returned no sentences");
     return { mode: "llm", model, sentences };
   } catch (e) {

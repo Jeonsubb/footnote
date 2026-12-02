@@ -1,6 +1,6 @@
-# 003 After the first real payment: depth, audit from the ledger, release, result page
+# 003 After the first real payment: depth, audit from the ledger, release, result page, publishing only what is paid
 
-Status: implemented (2026-12-02). Reviews: [code](reviews/003-code-review.md).
+Status: implemented (2026-12-02). Reviews: [code, sections 1 to 5](reviews/003-code-review.md), [code, section 6](reviews/003-publish-review.md).
 
 ## Background
 
@@ -92,6 +92,55 @@ written on the intent.
 attribution verified, network, raw authorization amount, recipient, payer, transaction hash), each value as the
 gateway returned it or "unavailable", followed by the ledger side (report, publisher's decision).
 
+## 6. Publish only what is paid for
+
+Running the audit over the answers on the live site showed two faults.
+
+- The audit almost never found anything. It looked for a passage word for word, or for a sentence sharing 85%
+  of its tokens with a passage in both directions; the model changes an ending or a word, and the match was
+  lost. Answers that plainly repeated a passage were reported as reproducing nothing.
+- When a citation failed the support check, the sentence was still published, marked "not charged". The
+  publisher's text was used and not paid for.
+
+Both sides now use one function, `reproduces(passage, sentences)` in `src/shared/text.ts`. Texts are compared
+after `strip`: NFKC folding, lower case, everything but letters and digits removed. The answer's sentences are
+joined, so a passage split over two sentences is found. A passage counts as repeated when
+
+- it appears word for word, or
+- common runs of at least eight characters cover at least 60% of it, or
+- at least twenty consecutive characters of it appear.
+
+Passages under 20 characters (12 after `strip`) are not looked for. A changed ending or a swapped word still
+counts; the same idea in other words does not, and neither does sharing a few terms. (The first version counted
+shared character trigrams as a bag; a reviewer showed a short passage matching a sentence that merely used the
+same terms, see [the review](reviews/003-publish-review.md).)
+
+Before publishing, `publishable(draft, checked, served)` in `src/payer/verify.ts` decides what of the draft is
+published. `served` is every passage the agent received for the question, not only the ones shown to the model.
+
+- A sentence that names citations of which none passed all three checks is left out. A citation without a
+  quote is kept in the draft so that it fails, instead of disappearing.
+- If the remaining sentences together repeat a served passage that is not being paid for, every sentence that
+  shares wording with that passage (a common run of eight characters) is left out; if the passage only shows
+  across a sentence boundary, the sentence carrying most of it. A passage is identified by its text. This is
+  applied until nothing changes, because leaving a sentence out can remove a payment.
+- A kept sentence carries only the citations that held up, matched by passage and quote; citations are
+  renumbered.
+
+The answer id is computed from the published sentences. For each left-out sentence the answer record keeps the
+reason and, per citation, which passage and how the checks went (`leftOut: [{ text?, reason, citations }]`); the
+sentence itself only if it shares no wording with any served passage, and never a passage's text. If nothing is
+left, the answer says that no supported answer could be written.
+
+Recording on the ledger is retried once at the terms the ledger has by then (a raised price only up to
+`PAYER_MAX_PRICE_PER_CITATION`, default 0.05 USD). A footnote says "paid citation" only when its record is on
+the ledger.
+
+The publisher's audit asks the same question of the same input. So an answer the agent publishes comes back
+from an audit with every repeated passage recorded, as far as passages the agent was served are concerned and
+unless recording failed twice. The agent cannot check text it never fetched. Answers published before this
+change can be flagged: one on the live site now is (three passages repeated, two recorded).
+
 ## Testing
 
 `test/e2e-local.test.ts`: a transfer one and two blocks deep is not acted on with a depth of three, the third
@@ -102,3 +151,11 @@ sentences under another time reports them unrecorded whatever list the caller se
 a submitted payment to `confirmed`; the 121st passage request from one address is refused; content that is not
 the registered version is not served and the payer signs nothing new for it; two confirmation requests at once
 send one transaction.
+
+`test/verify.test.ts`: `reproduces` on Korean and English pairs (changed ending, swapped word, spacing, one
+clause inside framing, a passage split over two sentences, a sentence from the middle of a long passage,
+zero-width and full-width characters; other words, the same topic, and a short passage sharing only terms do
+not match; the 19 and 20 character floors); `publishable` on a draft with a paid sentence, a failed citation, an
+uncited copy, a cited sentence that copies another passage, and a case that needs a second pass.
+`test/e2e-local.test.ts`: such a draft goes through `ask`; the publishers then audit the published answer and
+find everything repeated recorded, and audit the left-out copy and flag it.

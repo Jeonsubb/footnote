@@ -23,7 +23,7 @@ import { operatorCode } from "../shared/operator.ts";
 import { loadCorpus, proofOf, type Corpus } from "../shared/corpus.ts";
 import { JsonStore, toJson } from "../shared/store.ts";
 import { evictReceipts, isBytes32, normalizeIndexes, receiptDigest, verifyReceipt } from "../shared/receipt.ts";
-import { canonical, overlap, tokens } from "../shared/text.ts";
+import { canonical, indexText, reproduces, tokens } from "../shared/text.ts";
 
 interface Invoice {
   flowId: string;
@@ -357,12 +357,9 @@ class Publisher {
   async audit(input: { answer?: { question: string; sentences: { text: string; cites: { pid: string; quote: string }[] }[]; createdAt: string }; answerText?: string; recorded?: { index: number; textHash?: Hex }[]; payer?: Hex }) {
     const text = canonical(input.answer ? input.answer.sentences.map((s) => s.text).join(" ") : (input.answerText ?? ""));
     if (text.length > MAX_AUDIT_TEXT) throw new HttpError(400, `the answer is longer than ${MAX_AUDIT_TEXT} characters`);
-    const sentences = text.split(/(?<=[.!?])\s+/u).filter((s) => s.length >= 20).slice(0, 300);
-    const used = this.corpus.passages.filter((p) => {
-      if (p.text.length < 20) return false;
-      if (text.includes(p.text)) return true;
-      return sentences.some((s) => overlap(p.text, s) >= 0.85 && overlap(s, p.text) >= 0.85);
-    });
+    // the same question the payer asks itself before publishing: do the answer's sentences, taken together, repeat this passage?
+    const answerText = indexText(input.answer ? input.answer.sentences.slice(0, 300).map((s) => s.text) : [text]);
+    const used = this.corpus.passages.filter((p) => reproduces(p.text, answerText));
 
     let basis: "ledger" | "caller";
     let answerId: Hex | undefined;

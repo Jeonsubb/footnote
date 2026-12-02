@@ -138,3 +138,94 @@ test("the operator code covers name, payer and every recipient, also a missing o
   // a name cannot be crafted to look like another layout of the fields
   assert.notEqual(operatorCode(`A","${payer.toLowerCase()}`, payer, []), operatorCode("A", payer, []));
 });
+
+test("repeats: a changed ending or a swapped word still counts; other words, or a few shared terms, do not", async () => {
+  const { reproduces, strip } = await import("../src/shared/text.ts");
+  const passage = "각 사건의 상태는 자기 주기마다 되풀이되므로, 전체 상태는 모든 주기의 최소공배수마다 똑같이 되풀이된다.";
+  assert.equal(reproduces(passage, [passage]), true, "word for word");
+  assert.equal(reproduces(passage, ["각 신호등의 상태는 자기 주기마다 되풀이되므로, 전체 상태는 모든 주기의 최소공배수마다 똑같이 되풀이됩니다."]), true, "one word swapped, polite ending");
+  assert.equal(reproduces(passage, ["각 사건의  상태는 자기주기마다 되풀이되므로 전체 상태는 모든 주기의 최소공배수마다 똑같이 되풀이된다"]), true, "spacing and punctuation");
+  assert.equal(reproduces(passage, ["전체 상태는 모든 주기의 최소공배수마다 똑같이 되풀이된다는 점만 기억하면 충분합니다."]), true, "one clause copied, the rest framing");
+  assert.equal(reproduces(passage, ["각 사건의 상태는 자기 주기마다 되풀이되므로,", "전체 상태는 모든 주기의 최소공배수마다 똑같이 되풀이된다."]), true, "split over two sentences");
+  assert.equal(reproduces(passage, ["그래서 여러 주기를 함께 볼 때는 가장 작은 공통 배수 하나만 살펴보면 됩니다."]), false, "the same idea in other words");
+  assert.equal(reproduces(passage, ["오늘 날씨가 맑다.", "최소공배수는 두 수의 곱을 최대공약수로 나눈 값이다."]), false, "the same topic");
+  // a short passage that only shares its terms with a sentence saying something else
+  assert.equal(reproduces("최소공배수는 최대공약수로부터 구한다.", ["최소공배수는 두 수의 곱을 최대공약수로 나누어 구한다."]), false);
+  assert.equal(reproduces("최소공배수는 최대공약수로부터 구한다.", ["먼저, 최소공배수는 최대공약수로부터 구한다."]), true, "but word for word it is found");
+  // the floors: 20 characters, and 12 once spaces and punctuation are gone
+  const nineteen = "가나다라마바사아자차카타파하거너더러머";
+  assert.equal(nineteen.length, 19);
+  assert.equal(reproduces(nineteen, [nineteen]), false, "under 20 characters is not looked for");
+  assert.equal(reproduces(`${nineteen}버`, [`${nineteen}버`]), true);
+  assert.equal(reproduces("a[i][j] = a[i-1][j] + a[i][j-1];", ["a[i][j] = a[i-1][j] + a[i][j-1];"]), false, "a line that is almost all symbols is not looked for, on either side");
+  // a sentence taken from the middle of a long passage
+  const long = "유클리드 호제법은 두 수의 최대공약수를 구하는 방법이다. 큰 수를 작은 수로 나눈 나머지를 구하고, 작은 수와 그 나머지에 대해 같은 일을 되풀이한다. 나머지가 0이 되면 그때의 작은 수가 최대공약수다.";
+  assert.equal(reproduces(long, ["큰 수를 작은 수로 나눈 나머지를 구하고, 작은 수와 그 나머지에 대해 같은 일을 되풀이한다."]), true);
+  assert.equal(reproduces("Signed integer overflow is undefined behaviour in C++ and must be avoided.", ["signed integer overflow is undefined behavior in C++, and must be avoided"]), true, "English, spelling variant");
+  // letter forms and invisible characters do not hide a copy
+  const hidden = [...passage].map((ch, i) => (i % 2 ? `${ch}\u200b` : ch)).join("");
+  assert.equal(reproduces(passage, [hidden]), true, "zero-width characters between letters");
+  assert.equal(reproduces("변수는 long long으로 선언하는 편이 안전하다고 본다", ["변수는 ｌｏｎｇ ｌｏｎｇ으로 선언하는 편이 안전하다고 본다"]), true, "full-width letters");
+  assert.equal(strip("가 나-다\u200b（ｌ）"), "가나다l");
+});
+
+test("only what is paid for is published", async () => {
+  const { publishable } = await import("../src/payer/verify.ts");
+  const { reproduces } = await import("../src/shared/text.ts");
+  const src = `0x${"aa".repeat(32)}` as const;
+  const passage = (index: number, text: string) => ({ sourceId: src, index, publisher: "Pub", text });
+  const p1 = passage(1, "최소공배수를 누적하는 변수는 long long으로 선언하는 편이 안전하다");
+  const p2 = passage(2, "부호 있는 정수의 오버플로는 정의되지 않은 동작이다");
+  const p3 = passage(3, "나눗셈을 먼저 하면 중간값이 결과보다 커지지 않는다는 점을 이용한다");
+  const p4 = passage(4, "곱셈이 먼저 계산되어 결과가 범위 안에 있어도 중간값이 넘칠 수 있다");
+  const served = [p1, p2, p3, p4];
+  const chk = (p: { index: number; text: string }, sentence: number, billable: boolean, quote = "q") => ({ pid: `P${p.index}`, slug: "s", publisher: "Pub", sourceId: src, index: p.index, url: "u", passage: p.text, quote, sentence, proofOk: true, quoteOk: true, supportOk: billable, supportBy: "test", billable }) as any;
+  const draft = {
+    mode: "llm" as const,
+    sentences: [
+      { text: "누적 변수는 long long으로 두는 것이 좋습니다.", cites: [{ pid: "P1", quote: "q" }] }, // 0: held up
+      { text: "정수 오버플로는 항상 예외를 던집니다.", cites: [{ pid: "P2", quote: "q" }] }, // 1: its only citation failed
+      { text: "나눗셈을 먼저 하면 중간값이 결과보다 커지지 않는다는 점을 이용합니다.", cites: [] }, // 2: repeats P3, uncited
+      { text: "정리하면 자료형과 계산 순서를 함께 봐야 합니다.", cites: [] }, // 3: nobody's text
+      { text: "두 가지 모두 중요합니다.", cites: [{ pid: "P1", quote: "q" }, { pid: "P1", quote: "made up" }, { pid: "P2", quote: "q" }] }, // 4: one of three held up
+      { text: "곱셈이 먼저 계산되어 결과가 범위 안에 있어도 중간값이 넘칠 수 있습니다.", cites: [{ pid: "P1", quote: "q" }] }, // 5: cites P1 (fine) but repeats P4, unpaid
+    ],
+  };
+  const checked = [chk(p1, 0, true), chk(p2, 1, false), chk(p1, 4, true), chk(p1, 4, false, "made up"), chk(p2, 4, false), chk(p1, 5, true)];
+  const out = publishable(draft, checked, served);
+  assert.deepEqual(out.sentences.map((s) => s.text), [draft.sentences[0]!.text, draft.sentences[3]!.text, draft.sentences[4]!.text]);
+  assert.deepEqual(out.sentences[2]!.cites, [{ pid: "P1", quote: "q" }], "a kept sentence carries only the citation that held up, not another quote of the same passage");
+  assert.deepEqual(out.citations.map((c) => [c.pid, c.sentence]), [["P1", 0], ["P1", 2]], "citations point at the published sentences");
+  assert.ok(out.citations.every((c) => c.billable));
+  assert.deepEqual(out.leftOut.map((l) => l.reason.replace(/ of Pub.*/, "")), ["none of its citations held up", "it repeats passage #3", "it repeats passage #4"]);
+  // what is kept of a left-out sentence never carries a publisher's wording
+  assert.equal(out.leftOut[0]!.text, draft.sentences[1]!.text, "its own words: shown");
+  assert.equal(out.leftOut[1]!.text, undefined, "a copy of an unpaid passage: not shown");
+  assert.equal(out.leftOut[2]!.text, undefined);
+  assert.ok(!JSON.stringify(out.leftOut).includes(p3.text.slice(0, 12)) && !JSON.stringify(out.leftOut).includes("passage\""), "no passage text among what is stored");
+  // the claim itself: what is published repeats no served passage that is not paid
+  const paidTexts = new Set(out.citations.map((c) => c.passage));
+  for (const p of served) if (!paidTexts.has(p.text)) assert.equal(reproduces(p.text, out.sentences.map((s) => s.text)), false, `passage #${p.index}`);
+
+  // the same repeated sentence is fine once its passage is paid for
+  const paid = publishable({ ...draft, sentences: [{ text: draft.sentences[2]!.text, cites: [{ pid: "P3", quote: "q" }] }] }, [chk(p3, 0, true)], served);
+  assert.equal(paid.sentences.length, 1);
+  assert.equal(paid.leftOut.length, 0);
+
+  // leaving one sentence out can make another unpaid: A pays for P1 but repeats unpaid P4; B repeats P1 and relied on A's payment
+  const chain = {
+    mode: "llm" as const,
+    sentences: [
+      { text: "곱셈이 먼저 계산되어 결과가 범위 안에 있어도 중간값이 넘칠 수 있다.", cites: [{ pid: "P1", quote: "q" }] },
+      { text: "최소공배수를 누적하는 변수는 long long으로 선언하는 편이 안전합니다.", cites: [] },
+    ],
+  };
+  const two = publishable(chain, [chk(p1, 0, true)], served);
+  assert.deepEqual(two.sentences, [], "the second sentence goes too, in a second pass");
+  assert.deepEqual(two.leftOut.map((l) => l.reason.replace(/ of Pub.*/, "")), ["it repeats passage #4", "it repeats passage #1"]);
+
+  // a passage split over two sentences, each too short to be caught alone
+  const split = publishable({ mode: "llm" as const, sentences: [{ text: "부호 있는 정수의 오버플로는", cites: [] }, { text: "정의되지 않은 동작이다.", cites: [] }] }, [], served);
+  assert.ok(split.sentences.length < 2, "at least one half is left out");
+  assert.equal(reproduces(p2.text, split.sentences.map((s) => s.text)), false);
+});
