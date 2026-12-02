@@ -9,5 +9,5 @@ implementation a fresh session reviews the code against the design, and that rep
 
 | Doc | Status | Reviews |
 |---|---|---|
-| [001 Real HSP gateway and approval before signing](001-real-hsp-and-approval.md) | implemented; first real payment pending operator confirmation | [design 1](reviews/001-round1.md), [design 2](reviews/001-round2.md), [code](reviews/001-code-review.md), [code, second pass](reviews/001-recheck.md) |
+| [001 Real HSP gateway and approval before signing](001-real-hsp-and-approval.md) | implemented; first real payment made 2026-12-02 | [design 1](reviews/001-round1.md), [design 2](reviews/001-round2.md), [code](reviews/001-code-review.md), [code, second pass](reviews/001-recheck.md) |
 | [002 Signed access receipts](002-access-receipts.md) | implemented | [design](reviews/002-round1.md), [code](reviews/002-code-review.md) |

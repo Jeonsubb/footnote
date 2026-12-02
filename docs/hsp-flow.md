@@ -3,7 +3,8 @@
 HSP Agentic Payment is reached over MCP (Streamable HTTP), configuration key `hsp-agentic-payment`, QA endpoint
 `https://mcp-qa.hashkeymerchant.com/`. The gateway's tool list (names, descriptions, input schemas) and its
 chain config are saved in `fixtures/` exactly as the gateway returned them; the client is written against them
-and tested against them (`test/hsp-client.test.ts`). The full design, with its review history, is
+and tested against them (`test/hsp-client.test.ts`). The replies of the first real payment (`create_order`,
+`get_order`, `prepare_payment`, `query_payment`) are recorded there too. The full design, with its review history, is
 [designs/001-real-hsp-and-approval.md](designs/001-real-hsp-and-approval.md).
 
 ## The two sides

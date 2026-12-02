@@ -1,5 +1,7 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import type { Hex } from "viem";
-import { settings } from "../shared/config.ts";
+import { envOpt, paths, settings } from "../shared/config.ts";
 import { McpClient, type McpTool } from "./mcp.ts";
 
 /**
@@ -109,6 +111,22 @@ export function phaseOf(status: string): PaymentPhase {
 export class GatewayShapeError extends Error {}
 const keysOf = (raw: unknown): string => (raw && typeof raw === "object" ? Object.keys(raw as object).slice(0, 20).join(", ") : typeof raw);
 
+/**
+ * With HSP_CAPTURE=1 the gateway's replies to the calls that carry no signature are written under
+ * var/hsp-capture/, so that the first real replies can be turned into fixtures. Never finalize or
+ * submit: their arguments and replies contain the signed mandate.
+ */
+function capture(name: string, result: unknown): void {
+  if (envOpt("HSP_CAPTURE") !== "1" || !["create_order", "get_order", "prepare_payment", "query_payment"].includes(name)) return;
+  try {
+    const dir = resolve(paths.var, "hsp-capture");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(resolve(dir, `${name}-${Date.now()}.json`), JSON.stringify(result, null, 2), { mode: 0o600 });
+  } catch {
+    /* capturing must never break a payment */
+  }
+}
+
 /** Finds the first of `keys` anywhere in a nested object (breadth first). */
 export function find(obj: unknown, keys: string[]): unknown {
   const queue: unknown[] = [obj];
@@ -170,7 +188,9 @@ export class HspClient {
     for (const [k, v] of Object.entries(args)) if (v !== undefined) clean[k] = v;
     const props = (this.mcp.tools.get(name) as McpTool | undefined)?.inputSchema?.properties;
     if (props) for (const k of Object.keys(clean)) if (!(k in props)) throw new Error(`${name}: argument "${k}" is not in the gateway's schema`);
-    return this.mcp.callTool<T>(name, clean);
+    const result = await this.mcp.callTool<T>(name, clean);
+    capture(name, result);
+    return result;
   }
 
   async getChainConfig(): Promise<{ tokens: ChainToken[]; raw: unknown }> {
@@ -189,10 +209,11 @@ export class HspClient {
   /** Reads the order back from the gateway: who gets paid, on which chain, in which token, how much. */
   async getOrder(flowId: string): Promise<OrderView> {
     const raw = await this.call("get_order", { flow_id: flowId });
-    const methodData = find(raw, ["method_data"]) as { data?: Record<string, unknown> }[] | undefined;
+    // the live gateway lists the methods twice: flat at the top level, and wrapped in `data` inside the cart
+    const methodData = find(raw, ["method_data"]) as (Record<string, unknown> & { data?: Record<string, unknown> })[] | undefined;
     if (!Array.isArray(methodData) || methodData.length === 0) throw new GatewayShapeError(`get_order returned no method_data (reply keys: ${keysOf(raw)})`);
     const methods: OrderMethod[] = methodData.map((m) => {
-      const d = m?.data;
+      const d = m?.data !== null && typeof m?.data === "object" ? m.data : m;
       if (!d || !isAddr(d.contract_address) || !isAddr(d.pay_to) || d.chain_id === undefined) throw new GatewayShapeError(`get_order returned a payment method without chain_id, contract_address or pay_to (method keys: ${keysOf(d)})`);
       return { chainId: Number(d.chain_id), contract: d.contract_address, payTo: d.pay_to, coin: str(d.coin), network: str(d.network) };
     });

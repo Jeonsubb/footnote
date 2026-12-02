@@ -157,3 +157,34 @@ test("query_payment is read as the organisers' guide describes it: fields under 
   nextReply = { query_payment: { code: 0, data: { status: "payment-processing", attribution_verified: true } } };
   assert.equal((await hsp.queryPayment({ flowId: "F", merchantName: "Team" })).phase, "pending");
 });
+
+test("the first real order's get_order reply is read correctly", async () => {
+  const { readFileSync } = await import("node:fs");
+  const real = JSON.parse(readFileSync(new URL("../fixtures/hsp-qa-get-order.json", import.meta.url), "utf8")) as { result: unknown };
+  const hsp = new HspClient(`http://127.0.0.1:${PORT}/`);
+  nextReply = { get_order: { code: 0, data: real.result } };
+  const order = await hsp.getOrder("F");
+  assert.equal(order.methods.length, 1);
+  assert.deepEqual(order.methods[0], { chainId: 11155111, contract: "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238", payTo: "0xCEAb8bc111e12EcBB8d933d6B1683C70e8bBbd80", coin: "USDC", network: "sepolia" });
+  assert.equal(order.amountUsd, "0.06");
+  assert.equal(order.hasModifiers, false);
+  assert.equal(order.merchantName, "Footnote");
+  assert.match(order.paymentRequestId!, /^FN-cpp-pitfalls-/);
+});
+
+test("the first real quote and status replies are read correctly", async () => {
+  const { readFileSync } = await import("node:fs");
+  const load = (name: string) => (JSON.parse(readFileSync(new URL(`../fixtures/${name}`, import.meta.url), "utf8")) as { result: unknown }).result;
+  const hsp = new HspClient(`http://127.0.0.1:${PORT}/`);
+  nextReply = { prepare_payment: { code: 0, data: load("hsp-qa-prepare-payment.json") }, query_payment: { code: 0, data: load("hsp-qa-query-payment.json") } };
+  const quote = await hsp.preparePayment({ flowId: "F", payer: "0x6C239E20153F7c3EE8E1a139511B25Ff4DcCbF28", protocol: "eip3009" });
+  assert.equal(quote.tokenTotalRaw, 60013n);
+  assert.equal(quote.eip712.primaryType, "TransferWithAuthorization");
+  assert.equal(quote.payTo, "0xCEAb8bc111e12EcBB8d933d6B1683C70e8bBbd80");
+  assert.equal(quote.payer, "0x6C239E20153F7c3EE8E1a139511B25Ff4DcCbF28");
+  assert.match(quote.paymentRequestId!, /^FN-cpp-pitfalls-/);
+  assert.equal(quote.quoteExpiresAt, "2026-12-02T10:22:19Z");
+  assert.equal((quote.handoff.payment_payload as { payload: { signature: string } }).payload.signature, "", "the recorded quote is unsigned");
+  const paid = await hsp.queryPayment({ flowId: "F", merchantName: "Footnote" });
+  assert.deepEqual({ status: paid.status, phase: paid.phase, attributed: paid.attributionVerified, tx: paid.txHash, network: paid.network, payTo: paid.payTo, payer: paid.payer }, { status: "payment-included", phase: "included", attributed: true, tx: "0x547b7fd5419f25f817957d3fcf3e1f313ef13df22295198825159cc3b27d42e0", network: "sepolia", payTo: "0xCEAb8bc111e12EcBB8d933d6B1683C70e8bBbd80", payer: "0x6C239E20153F7c3EE8E1a139511B25Ff4DcCbF28" });
+});

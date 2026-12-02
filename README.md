@@ -9,12 +9,15 @@ Built for the HSK Chain Horizon Hackathon Seoul, Track 2 (Agent Payments & A2A S
 - Live demo: http://43.200.46.88/
 - Ledger contract on HSK Chain testnet: [`0x024bf0d75c30d2e4a414a11d1b647292863353b0`](https://testnet-explorer.hskchain.net/address/0x024bf0d75c30d2e4a414a11d1b647292863353b0)
 
-> **Status of the HSP connection (2026-12-02).** The HSP QA gateway allow-listed our server and the client is
-> written against its live tool schemas (saved in `fixtures/`). The gateway asks that a person confirms the
-> merchant name, payer and recipients before orders are created, so the first real payment waits for the
-> operator's confirmation (see [Operator](#operator-confirmation)). Until then the demo runs against a local
-> stand-in with the same tools, argument names and result fields, which settles a test token on HSK Chain
-> testnet. The UI says which one it is talking to. Details: [docs/hsp-flow.md](docs/hsp-flow.md).
+> **Status of the HSP connection (2026-12-02).** The live demo settles through the real HSP QA gateway, under
+> the merchant name `Footnote`, in Circle's test USDC on Ethereum Sepolia. The first payment: the publisher's
+> agent created the order, the answering agent read it back, locked a quote of 60013 token units for a debt of
+> 0.06 USD, signed after approval, and the gateway executed it in
+> [`0x547b7fd5…42e0`](https://sepolia.etherscan.io/tx/0x547b7fd5419f25f817957d3fcf3e1f313ef13df22295198825159cc3b27d42e0) (`attribution_verified: true`). It was
+> [reported](https://testnet-explorer.hskchain.net/tx/0x763c67d650f248f6d51e31444eca9aaea04d14a9a213d54c0dcbd7e3b940aff2) on the ledger on HSK Chain testnet and
+> [confirmed](https://testnet-explorer.hskchain.net/tx/0x6b0d30827a8435ac5a03e5b036e78c7feb85da68c3d0b30541250488593bb588) by the publisher's agent after it found the
+> transfer itself. The gateway's replies from that payment are in `fixtures/`. A local stand-in with the same
+> tools and reply shapes is used by the tests. Details: [docs/hsp-flow.md](docs/hsp-flow.md).
 
 ![An answer with footnotes, the three checks and what it owes](docs/img/04-answer.png)
 
@@ -79,6 +82,10 @@ The HSP gateway asks that a person sees recipient, payer and the exact token amo
 
 ![The review card a person sees before anything is signed](docs/img/06-review.png)
 
+After submission the row shows the HSP order, the transfer on the settlement chain, the report and the publisher's confirmation on the ledger, and what the gateway itself last said about the payment:
+
+![Settlements: payments through the HSP QA gateway on top, older rows from the simulator below](docs/img/08-settlements.png)
+
 Each payment is an intent with a state machine built so that no timeout, crash, double click or early rejection leads to paying the same debt twice: once a signature exists, the intent blocks any new payment to that publisher until the authorization has been used or can no longer be used, judged by the settlement chain's own clock.
 
 ### Who counts the citations
@@ -105,6 +112,8 @@ HSK Chain testnet (chain id 133):
 |---|---|
 | FootnoteLedger | `0x024bf0d75c30d2e4a414a11d1b647292863353b0` |
 | Test token used only by the simulator | `0x03323a2487ae9235316fbd9bac51cace3ffe4e84` |
+
+Payments settle on Ethereum Sepolia in Circle's test USDC (`0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238`), the token the organisers name for payment testing; the gateway executes the transfer and the ledger on HSK Chain records the report and the confirmation.
 
 Three publishers are registered for the demo. One is a real post from the project owner's blog (jeonsubb.com), adapted by him. The other two are sample publishers whose text was written for this demo; they are labelled as samples in the UI.
 
@@ -138,7 +147,7 @@ HSP_MODE=real npm run hsp:probe   # lists the gateway's tools, schemas and chain
 ## Tests
 
 ```sh
-npm test                 # 54 tests; 23 of them run the whole flow on a local anvil chain
+npm test                 # 56 tests; 23 of them run the whole flow on a local anvil chain
 npm run test:contracts   # 15 Foundry tests (needs: cd contracts && forge install foundry-rs/forge-std --no-git)
 ```
 
@@ -174,6 +183,8 @@ ops/               nginx and systemd files for the demo server
 - The audit catches text that is reproduced closely, not a paraphrase that was used and not cited.
 - Amounts are small, so they accumulate on a tab and are paid in one HSP payment per publisher. Only EIP-3009 tokens with 6 decimals are supported.
 - There is no dispute process beyond what the ledger records: reject, re-pay, or the publisher taking a rejection back.
+- The gateway converts the USD price to the token at its own rate, so the signed token amount can be slightly above the debt (60013 units for 0.06 USD in the first payment). The agent accepts a bounded amount above the debt and credits the ledger with the debt.
+- The operator who approves payments is trusted. In this demo that role is held by the team.
 
 ## License
 

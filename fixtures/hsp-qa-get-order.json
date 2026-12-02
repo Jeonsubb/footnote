@@ -1,0 +1,74 @@
+{
+  "capturedAt": "2026-12-02T10:16:15Z",
+  "source": "https://mcp-qa.hashkeymerchant.com/ get_order, first real order",
+  "result": {
+    "base_fee": "0.01",
+    "cart_mandate_id": "CART-FN-cpp-pitfalls-mx5z0nav-b88148",
+    "cartmandate": {
+      "contents": {
+        "cart_expiry": "2026-12-02T12:16:14Z",
+        "id": "CART-FN-cpp-pitfalls-mx5z0nav-b88148",
+        "merchant_name": "Footnote",
+        "payment_request": {
+          "details": {
+            "display_items": [
+              {
+                "amount": {
+                  "currency": "USD",
+                  "value": "0.06"
+                },
+                "label": "3 verified citations of C++ 실수 모음 (sample publisher)"
+              }
+            ],
+            "id": "FN-cpp-pitfalls-mx5z0nav-b88148",
+            "total": {
+              "amount": {
+                "currency": "USD",
+                "value": "0.06"
+              },
+              "label": "Total"
+            }
+          },
+          "method_data": [
+            {
+              "data": {
+                "chain_id": 11155111,
+                "coin": "USDC",
+                "contract_address": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
+                "network": "sepolia",
+                "pay_to": "0xCEAb8bc111e12EcBB8d933d6B1683C70e8bBbd80",
+                "x402Version": 2
+              },
+              "supported_methods": "https://www.x402.org/"
+            }
+          ]
+        },
+        "user_cart_confirmation_required": false
+      },
+      "merchant_authorization": "<JWT signed by the gateway, removed>"
+    },
+    "gas_fee_configs": [
+      {
+        "gas_fee_advanced": false,
+        "network": "sepolia"
+      }
+    ],
+    "merchant_name": "Footnote",
+    "method_data": [
+      {
+        "chain_id": 11155111,
+        "coin": "USDC",
+        "contract_address": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
+        "network": "sepolia",
+        "pay_to": "0xCEAb8bc111e12EcBB8d933d6B1683C70e8bBbd80",
+        "x402Version": 2
+      }
+    ],
+    "payment_amount": {
+      "currency": "USD",
+      "value": "0.06"
+    },
+    "payment_request_id": "FN-cpp-pitfalls-mx5z0nav-b88148",
+    "status": "payment-required"
+  }
+}

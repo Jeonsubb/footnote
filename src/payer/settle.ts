@@ -287,7 +287,7 @@ export function prepareSettlement(sourceId: Hex): Promise<PaymentIntent> {
     }
     assertPolicy(prepared.tokenTotalRaw);
     const fee = prepared.tokenTotalRaw - amount;
-    checks.push({ label: "Data to sign moves the exact amount from this agent to the recipient", ok: true, detail: fee > 0n ? `includes a network fee of ${fee} units` : "no fee on top" });
+    checks.push({ label: "Data to sign moves the exact amount from this agent to the recipient", ok: true, detail: fee > 0n ? `${fee} units above the debt: the gateway's token rate and fees` : "nothing on top" });
     checks.push({ label: "Authorization expires soon after the quote", ok: true, detail: `valid until ${new Date(auth.validBefore * 1000).toISOString()}` });
     // informational: a wrong name cannot redirect money, it only makes the signature unusable
     const domainName = prepared.eip712.domain.name;

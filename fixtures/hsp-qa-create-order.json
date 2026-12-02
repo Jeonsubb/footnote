@@ -1,0 +1,10 @@
+{
+  "capturedAt": "2026-12-02T10:16:14Z",
+  "source": "https://mcp-qa.hashkeymerchant.com/ create_order, first real order",
+  "result": {
+    "flow_id": "3eaa56b5-5007-47a7-9fcc-beae465fe027",
+    "merchant_name": "Footnote",
+    "payment_request_id": "FN-cpp-pitfalls-mx5z0nav-b88148",
+    "payment_url": "https://merchant-qa.hashkeymerchant.com/checkout/3eaa56b5-5007-47a7-9fcc-beae465fe027"
+  }
+}

@@ -344,11 +344,15 @@ asks once for the operator token and keeps it in `sessionStorage`.
 
 ## Open questions
 
-0. The exact nesting of `get_order` and `prepare_payment` results is not in the fixtures, because no real order
-   has been created yet (that needs the operator's confirmation). Fields are read by name wherever they are in
-   the result. The first real order's responses will be saved as fixtures.
-1. Whether the gateway accepts a 0.01 USD order. If not, `PAYER_MIN_SETTLEMENT` is raised. Prices are whole
-   cents (`scripts/register.ts` enforces it) so that every tab is an amount with two decimals.
-2. How long the gateway makes `validBefore`. If longer than `PAYER_MAX_AUTH_VALIDITY_S`, prepare fails with a
-   clear message and the setting is revisited with the operator.
-3. Whether `payment-included` is early enough for the demo. The publisher verifies the transfer itself, so yes.
+Answered by the first real payment on 2026-12-02 (Sepolia transaction `0x547b7fd5419f25f817957d3fcf3e1f313ef13df22295198825159cc3b27d42e0`):
+
+0. Reply shapes. `get_order` lists the payment methods twice, flat at the top level and wrapped in `data` inside
+   the cart; the client had expected only the wrapped form and was corrected. `prepare_payment` and
+   `query_payment` were read correctly. All four replies are in `fixtures/` (the quote unsigned, the cart's
+   gateway-signed token removed) and the client is tested against them.
+1. A 0.06 USD order was accepted. The quote was 60013 token units: the gateway converts USD to the token at
+   its own rate (0.9998 that day), so the signed amount is slightly above the debt. The allowance above the
+   debt (`PAYER_MAX_FEE`) covers it; the ledger is credited with the debt, not the token amount.
+2. `validBefore` was one hour after the quote, within `PAYER_MAX_AUTH_VALIDITY_S` (3600).
+3. `payment-included` came about ten seconds after submission. The publisher verifies the transfer itself, and
+   the gateway's later statuses are recorded on the payment as they arrive.

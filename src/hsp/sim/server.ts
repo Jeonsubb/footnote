@@ -187,7 +187,20 @@ const tools: Record<string, { description: string; inputSchema: object; run: (a:
     inputSchema: { type: "object", required: ["flow_id"], properties: { flow_id: { type: "string" } } },
     run: async (a) => {
       const o = byFlow(a.flow_id);
-      return { flow_id: o.flow_id, payment_request_id: o.payment_request_id, status: o.status, merchant_name: o.merchant_name, payment_amount: o.payment_amount, gas_fee_advanced: feeUnits() === 0n, cartmandate: { contents: o.contents } };
+      // shaped like the live gateway's reply (fixtures/hsp-qa-get-order.json): the methods once flat at the
+      // top level and once wrapped in `data` inside the cart
+      const methods = ((o.contents as any).payment_request.method_data as { data: Record<string, unknown> }[]).map((m) => m.data);
+      return {
+        flow_id: o.flow_id,
+        payment_request_id: o.payment_request_id,
+        cart_mandate_id: (o.contents as any).id,
+        status: o.status,
+        merchant_name: o.merchant_name,
+        payment_amount: { currency: "USD", value: o.payment_amount },
+        method_data: methods,
+        gas_fee_configs: methods.map((m) => ({ gas_fee_advanced: feeUnits() === 0n, network: m.network })),
+        cartmandate: { contents: o.contents },
+      };
     },
   },
   prepare_payment: {

@@ -1,0 +1,124 @@
+{
+  "capturedAt": "2026-12-02T10:17:20Z",
+  "source": "https://mcp-qa.hashkeymerchant.com/ prepare_payment, first real order (unsigned: the signature field is empty)",
+  "result": {
+    "cart_hash": "8016e47d3e5ee1b7a1ac02cf49115426996008b477931a6392a7358f67b7400e",
+    "eip712": {
+      "domain": {
+        "chainId": "0xaa36a7",
+        "name": "USDC",
+        "verifyingContract": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
+        "version": "2"
+      },
+      "message": {
+        "from": "0x6C239E20153F7c3EE8E1a139511B25Ff4DcCbF28",
+        "nonce": "0x8434edb76f4de6c069da8eed0e87e4adb15d8747116ed7ff56a97d5a985a588f",
+        "to": "0xCEAb8bc111e12EcBB8d933d6B1683C70e8bBbd80",
+        "validAfter": "0",
+        "validBefore": "1796210239",
+        "value": "60013"
+      },
+      "primaryType": "TransferWithAuthorization",
+      "types": {
+        "EIP712Domain": [
+          {
+            "name": "name",
+            "type": "string"
+          },
+          {
+            "name": "version",
+            "type": "string"
+          },
+          {
+            "name": "chainId",
+            "type": "uint256"
+          },
+          {
+            "name": "verifyingContract",
+            "type": "address"
+          }
+        ],
+        "TransferWithAuthorization": [
+          {
+            "name": "from",
+            "type": "address"
+          },
+          {
+            "name": "to",
+            "type": "address"
+          },
+          {
+            "name": "value",
+            "type": "uint256"
+          },
+          {
+            "name": "validAfter",
+            "type": "uint256"
+          },
+          {
+            "name": "validBefore",
+            "type": "uint256"
+          },
+          {
+            "name": "nonce",
+            "type": "bytes32"
+          }
+        ]
+      }
+    },
+    "pay_to": "0xCEAb8bc111e12EcBB8d933d6B1683C70e8bBbd80",
+    "payer": "0x6C239E20153F7c3EE8E1a139511B25Ff4DcCbF28",
+    "payment_details_id": "3778d104-30df-41cc-90d5-8fdc2b0441ee",
+    "payment_details_total": "0.06",
+    "payment_mandate_contents": {
+      "merchant_agent": "HSP Agentic Payment",
+      "payment_details_id": "3778d104-30df-41cc-90d5-8fdc2b0441ee",
+      "payment_details_total": {
+        "amount": {
+          "currency": "USD",
+          "value": "0.06"
+        },
+        "label": "Total"
+      },
+      "payment_mandate_id": "FN-cpp-pitfalls-mx5z0nav-b88148",
+      "payment_response": {
+        "details": {
+          "payment_payload": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiI2MDAxMyIsImFzc2V0IjoiMHgxYzdENEIxOTZDYjBDN0IwMWQ3NDNGYmM2MTE2YTkwMjM3OUM3MjM4IiwiZXh0cmEiOnsibmFtZSI6IlVTREMiLCJwcm90b2NvbCI6ImVpcDMwMDkiLCJ2ZXJzaW9uIjoiMiJ9LCJtYXhUaW1lb3V0U2Vjb25kcyI6MzYwMCwibmV0d29yayI6ImVpcDE1NToxMTE1NTExMSIsInBheVRvIjoiMHhDRUFiOGJjMTExZTEyRWNCQjhkOTMzZDZCMTY4M0M3MGU4YkJiZDgwIiwic2NoZW1lIjoiZXhhY3QifSwicGF5bG9hZCI6eyJhdXRob3JpemF0aW9uIjp7ImZyb20iOiIweDZDMjM5RTIwMTUzRjdjM0VFOEUxYTEzOTUxMUIyNUZmNERjQ2JGMjgiLCJub25jZSI6IjB4ODQzNGVkYjc2ZjRkZTZjMDY5ZGE4ZWVkMGU4N2U0YWRiMTVkODc0NzExNmVkN2ZmNTZhOTdkNWE5ODVhNTg4ZiIsInRvIjoiMHhDRUFiOGJjMTExZTEyRWNCQjhkOTMzZDZCMTY4M0M3MGU4YkJiZDgwIiwidmFsaWRBZnRlciI6IjAiLCJ2YWxpZEJlZm9yZSI6IjE3OTYyMTAyMzkiLCJ2YWx1ZSI6IjYwMDEzIn0sInNpZ25hdHVyZSI6IiJ9LCJ4NDAyVmVyc2lvbiI6Mn0="
+        },
+        "method_name": "https://www.x402.org",
+        "request_id": "FN-cpp-pitfalls-mx5z0nav-b88148"
+      },
+      "timestamp": "2026-12-02T10:17:19Z"
+    },
+    "payment_payload": {
+      "accepted": {
+        "amount": "60013",
+        "asset": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
+        "extra": {
+          "name": "USDC",
+          "protocol": "eip3009",
+          "version": "2"
+        },
+        "maxTimeoutSeconds": 3600,
+        "network": "eip155:11155111",
+        "payTo": "0xCEAb8bc111e12EcBB8d933d6B1683C70e8bBbd80",
+        "scheme": "exact"
+      },
+      "payload": {
+        "authorization": {
+          "from": "0x6C239E20153F7c3EE8E1a139511B25Ff4DcCbF28",
+          "nonce": "0x8434edb76f4de6c069da8eed0e87e4adb15d8747116ed7ff56a97d5a985a588f",
+          "to": "0xCEAb8bc111e12EcBB8d933d6B1683C70e8bBbd80",
+          "validAfter": "0",
+          "validBefore": "1796210239",
+          "value": "60013"
+        },
+        "signature": ""
+      },
+      "x402Version": 2
+    },
+    "payment_request_id": "FN-cpp-pitfalls-mx5z0nav-b88148",
+    "quote_expires_at": "2026-12-02T10:22:19Z",
+    "token_total_raw": "60013"
+  }
+}

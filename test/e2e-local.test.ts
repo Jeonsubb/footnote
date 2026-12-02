@@ -445,7 +445,7 @@ test("a network fee on top of the debt is shown, bounded, and paid as quoted", {
     const review = await settle.prepareSettlement(row.publisher.sourceId);
     assert.equal(review.tokenTotalRaw, row.outstanding + 5_000n);
     assert.equal(review.amount, row.outstanding, "the ledger amount stays what is owed");
-    assert.match(review.checks.find((c) => /exact amount/.test(c.label))!.detail!, /network fee of 5000 units/);
+    assert.match(review.checks.find((c) => /exact amount/.test(c.label))!.detail!, /5000 units above the debt/);
     await settle.approveIntent(review.id);
     await settle.submitIntent(review.id);
     const done = await settle.runIntent(review.id, 60_000, 300);
