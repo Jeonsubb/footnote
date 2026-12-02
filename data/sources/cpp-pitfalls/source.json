@@ -1,0 +1,3 @@
+{ "name": "C++ 실수 모음", "site": "https://example.org/cpp-pitfalls", "note": "Sample publisher. The text was written for this demo and is not a real site.",
+  "docs": { "overflow": { "title": "정수 오버플로와 최소공배수", "url": "https://example.org/cpp-pitfalls/overflow" },
+            "modulo": { "title": "나머지 연산과 인덱스", "url": "https://example.org/cpp-pitfalls/modulo" } } }

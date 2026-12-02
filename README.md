@@ -1,0 +1,180 @@
+# Footnote
+
+An answering agent that pays the sources it actually cited.
+
+When the agent answers a question, every sentence cites the passage it relies on. Citations that hold up are recorded on HSK Chain, the agent's tab with each publisher grows by that publisher's price per citation, and the tab is settled agent to agent through HSP (HashKey Settlement Platform).
+
+Built for the HSK Chain Horizon Hackathon Seoul, Track 2 (Agent Payments & A2A Settlement).
+
+- Live demo: http://43.200.46.88/
+- Ledger contract on HSK Chain testnet: [`0x024bf0d75c30d2e4a414a11d1b647292863353b0`](https://testnet-explorer.hskchain.net/address/0x024bf0d75c30d2e4a414a11d1b647292863353b0)
+
+> **Status of the HSP connection (2026-12-02).** The HSP QA gateway allow-listed our server and the client is
+> written against its live tool schemas (saved in `fixtures/`). The gateway asks that a person confirms the
+> merchant name, payer and recipients before orders are created, so the first real payment waits for the
+> operator's confirmation (see [Operator](#operator-confirmation)). Until then the demo runs against a local
+> stand-in with the same tools, argument names and result fields, which settles a test token on HSK Chain
+> testnet. The UI says which one it is talking to. Details: [docs/hsp-flow.md](docs/hsp-flow.md).
+
+![An answer with footnotes, the three checks and what it owes](docs/img/04-answer.png)
+
+## The problem
+
+AI systems answer from other people's writing, and the writers see less and less in return.
+
+- Click-through from AI tools to publisher sites fell from 0.8% to 0.27% between Q2 and Q4 2025 (TollBit data, reported by [Digiday](https://digiday.com/media/in-graphic-detail-ai-licensing-deals-protection-measures-arent-slowing-web-scraping/)).
+- More than 50 publisher–AI licensing deals have been signed since 2023, but they are negotiated one by one, and how to value a piece of content is still unresolved ([Cloudflare](https://blog.cloudflare.com/agentic-internet-bot-report)).
+- Existing marketplaces charge per page, per query or per use reported by the buyer ([Prebid](https://prebid.org/the-new-tollbooths-ai-content-marketplaces-and-intermediaries-explained/)).
+- In Korea, the three terrestrial broadcasters' suit against Naver over AI training on news is due for a first ruling on 2027-02-04 ([SBS](https://news.sbs.co.kr/news/endPage.do?news_id=N1008872600)).
+
+Bespoke deals reach large publishers. A personal blog or a small specialist site has no deal, and no way to see whether an answer used its text. Footnote is a small, concrete version of the missing piece: the unit is a citation that can be checked, the price is set by the publisher, and the payment needs no contract between the two sides.
+
+## How it works
+
+```mermaid
+sequenceDiagram
+    participant P as Publisher agent
+    participant L as FootnoteLedger (HSK Chain)
+    participant A as Answering agent
+    participant O as Operator (a person)
+    participant H as HSP gateway
+
+    P->>L: registerSource(content root, price per citation, payTo)
+    A->>P: search(question)
+    P-->>A: where the matches are (no text)
+    A->>P: signed receipt for the passages it wants
+    P-->>A: passages + Merkle proofs
+    Note over A: write answer, check each citation
+    A->>L: recordCitations(answer, passages, proofs, expected price)
+    Note over L: counts proven passages, adds to the tab
+    A->>P: signed invoice request
+    P->>H: create_order (payment terms)
+    A->>H: get_order, prepare_payment
+    Note over A: compare payee, amount, token with the ledger
+    A-->>O: recipient, payer, exact amount
+    O->>A: approve
+    A->>H: sign EIP-712, finalize_payment
+    O->>A: submit
+    A->>H: submit_payment
+    H-->>A: payment in a block
+    A->>L: reportPayment(payment id, transaction)
+    P->>L: confirmPayment, after finding the transfer on-chain
+```
+
+A citation is charged only when all three checks pass:
+
+1. **In the registered content.** The passage hashes to a leaf of the Merkle root the publisher registered on-chain. The contract verifies this again when the citation is recorded.
+2. **Quoted word for word.** The quoted words appear verbatim in that passage.
+3. **Supports the sentence.** Two judge models must both agree that the passage backs the sentence. Without a model key the check falls back to lexical overlap, and the receipt says so.
+
+A passage is counted once per answer, at the price the agent saw (the contract reverts if the publisher changed it in between). The contract keeps a tab per (paying agent, publisher): `due`, `reported`, `paid`.
+
+### Paying, with a person in between
+
+The HSP gateway asks that a person sees recipient, payer and the exact token amount before anything is signed. So a payment is three separate steps:
+
+1. **Prepare.** The publisher's agent states its terms as an HSP order. The answering agent reads the order back from the gateway and refuses unless the payee is the `payTo` registered on the ledger, the amount is what the ledger says is owed, there is one payment method and no surcharge, and the token is one the gateway lists. It locks a quote and checks the data it would sign field by field. Nothing is signed.
+2. **Approve.** The operator sees the review card and approves. Only now does the agent sign the EIP-3009 authorization and hand it to the gateway (`finalize_payment`).
+3. **Submit.** The operator approves again and the gateway executes (`submit_payment`). The agent follows the payment, finds the transfer on-chain by the token's `AuthorizationUsed` event, reports it on the ledger, and the publisher confirms after finding the transfer itself.
+
+![The review card a person sees before anything is signed](docs/img/06-review.png)
+
+Each payment is an intent with a state machine built so that no timeout, crash, double click or early rejection leads to paying the same debt twice: once a signature exists, the intent blocks any new payment to that publisher until the authorization has been used or can no longer be used, judged by the settlement chain's own clock.
+
+### Who counts the citations
+
+The paying agent records its own citations, so it could under-report. Three things limit that.
+
+- A publisher's agent sends passage text only against the payer's **signed receipt** naming exactly the passages it asked for, and keeps the receipt.
+- The answer is public and the content root is on-chain, so a publisher can run the same matcher over the answer, list passages that were reproduced but not recorded, and say for which of them it holds a receipt. The receipt page has an audit button that asks every publisher to do this.
+- A payment counts as paid only after the publisher's own agent finds the transfer on-chain and confirms. A report that matches no payment is rejected and the amount stays owed.
+
+### Who can be paid, and by whom
+
+Registration on the ledger is open to anyone, so the answering agent only fetches from, cites and pays sources on its operator's allowlist. The routes that move money need an operator token (always, when talking to the real gateway).
+
+### Operator confirmation
+
+The merchant name, the paying address and every recipient are fixed by the operator, not chosen by the agents at run time. The page `#/operator` shows them with a short code computed from all of them as they are on the ledger. Against the real gateway, neither side creates an order or prepares a payment unless that code has been set by the operator (`HSP_OPERATOR_CONFIRMED`). If a recipient or the merchant name changes, the code changes and the confirmation stops working.
+
+## What is deployed
+
+HSK Chain testnet (chain id 133):
+
+| Contract | Address |
+|---|---|
+| FootnoteLedger | `0x024bf0d75c30d2e4a414a11d1b647292863353b0` |
+| Test token used only by the simulator | `0x03323a2487ae9235316fbd9bac51cace3ffe4e84` |
+
+Three publishers are registered for the demo. One is a real post from the project owner's blog (jeonsubb.com), adapted by him. The other two are sample publishers whose text was written for this demo; they are labelled as samples in the UI.
+
+## Run it
+
+Requirements: Node 20 or newer. Foundry is needed only to rebuild or test the contracts.
+
+```sh
+npm install
+cp .env.example .env
+npm run keys                 # creates testnet wallets in .env
+# send a little testnet HSK to the DEPLOYER address (https://faucet.hsk.xyz), then:
+npm run deploy               # FootnoteLedger, and the simulator's test token when HSP_MODE=sim
+npm run fund                 # gas for the agents, test tokens for the paying agent
+npm run register             # registers the demo publishers
+npx tsx scripts/dev.ts       # simulator + publisher agents + web app in one process
+npm run e2e                  # or: one question, recorded and paid in three steps, printed to the terminal
+```
+
+Set `ANTHROPIC_API_KEY` in `.env` to have a model write the answers and judge the citations. Without it the agent quotes passages directly.
+
+To use the real HSP gateway from an allow-listed machine:
+
+```sh
+HSP_MODE=real npm run hsp:probe   # lists the gateway's tools, schemas and chain config
+# in .env: HSP_MODE=real, HSP_MERCHANT_NAME=<team name>, OPERATOR_TOKEN=<secret>,
+#          HSP_OPERATOR_CONFIRMED=<code shown on the #/operator page>
+# fund the paying agent with the gateway's test token (Circle test USDC on Ethereum Sepolia), restart
+```
+
+## Tests
+
+```sh
+npm test                 # 54 tests; 23 of them run the whole flow on a local anvil chain
+npm run test:contracts   # 15 Foundry tests (needs: cd contracts && forge install foundry-rs/forge-std --no-git)
+```
+
+The local end-to-end tests deploy both contracts, register the publishers, answer a question, record citations and pay in three steps through the simulated gateway. They also cover what must not happen: two prepares at once give one quote; two submits at once move money once; a quote that runs out before approval is never signed; a signature that was given but never submitted blocks further payment until the chain's clock is past its validity, and only then is a fresh order paid, once; a stranger's source on the ledger is ignored; an unsigned or replayed invoice request is refused; the publisher rejects a report only on proof and stays undecided when it cannot see the transaction yet; passage text is not served without a signed receipt, and a receipt works once.
+
+`test/hsp-client.test.ts` runs the HSP client against the live gateway's recorded tool list: every call must use only declared argument names and all required ones.
+
+## How it was reviewed
+
+Changes after the first build were designed in [docs/designs/](docs/designs/) before they were coded, following Google's [Elephant-Goldfish Model](https://github.com/google/elephant-goldfish-model): the session holding the project context drafts the design, and fresh sessions with no context review the document and the code it references. The payment design went through two rounds (both "no-go" before fixes) and two code reviews after implementation; the receipts design went through one round and one code review. The six records, with what was changed because of each finding and what was left open, are in [docs/designs/reviews/](docs/designs/reviews/). Among the things the reviewers caught: anyone could register a source and get paid by the public demo; two clicks could put two signed authorizations out for one debt; an early rejection by the publisher forced a second payment; a payment id could be used up by a stranger on the ledger; forty seconds of RPC trouble could turn a real payment into a dispute whose dismissal paid the debt again; strangers could push a payer's receipts out of a publisher's store.
+
+## Layout
+
+```
+contracts/         FootnoteLedger.sol, TestUSDC.sol (simulator only), Foundry tests
+src/shared/        passage splitting, canonical text, Merkle tree, receipts, config
+src/chain/         viem client, ledger calls, read-only access to settlement chains
+src/hsp/           MCP client, HSP tool wrapper, Cart Mandate builder, sim/ (stand-in gateway)
+src/publisher/     publisher agents: search, passages against receipts, HSP orders, decide, audit
+src/payer/         answering agent: retrieval, drafting, citation checks; settle.ts: payment intents
+src/web/public/    web UI
+data/sources/      demo publishers' documents
+fixtures/          the live gateway's tool list and chain config, used by tests
+docs/designs/      design documents and review records
+scripts/           keys, deploy, fund, register, e2e, hsp-probe
+ops/               nginx and systemd files for the demo server
+```
+
+## Limits
+
+- The support check is only as good as the judges. Requiring two models to agree lowers false charges; it does not remove them.
+- A receipt proves what a key asked a publisher for. It does not stop a payer from reading the same text elsewhere or fetching with another key; the audit then shows text reproduced without a receipt.
+- The audit catches text that is reproduced closely, not a paraphrase that was used and not cited.
+- Amounts are small, so they accumulate on a tab and are paid in one HSP payment per publisher. Only EIP-3009 tokens with 6 decimals are supported.
+- There is no dispute process beyond what the ledger records: reject, re-pay, or the publisher taking a rejection back.
+
+## License
+
+MIT

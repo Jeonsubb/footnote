@@ -1,0 +1,13 @@
+# Designs
+
+Changes after the first build are designed here before they are coded, following Google's
+[Elephant-Goldfish Model](https://github.com/google/elephant-goldfish-model): the session that holds the
+project context drafts the design ("Elephant"), and fresh sessions with no context review the document and
+the files it references ("Goldfish") for comprehension, weaknesses and implementation readiness.
+Review reports are kept in [reviews/](reviews/), with what was changed because of them. After each
+implementation a fresh session reviews the code against the design, and that report is kept too.
+
+| Doc | Status | Reviews |
+|---|---|---|
+| [001 Real HSP gateway and approval before signing](001-real-hsp-and-approval.md) | implemented; first real payment pending operator confirmation | [design 1](reviews/001-round1.md), [design 2](reviews/001-round2.md), [code](reviews/001-code-review.md), [code, second pass](reviews/001-recheck.md) |
+| [002 Signed access receipts](002-access-receipts.md) | implemented | [design](reviews/002-round1.md), [code](reviews/002-code-review.md) |

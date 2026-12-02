@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+.secrets/
+node_modules/
+dist/
+var/
+.DS_Store
+contracts/out/
+contracts/cache/
+contracts/lib/
+contracts/broadcast/
+data/sources/**/*.raw.txt

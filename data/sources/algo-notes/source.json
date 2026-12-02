@@ -1,0 +1,3 @@
+{ "name": "알고리즘 노트", "site": "https://example.org/algo-notes", "note": "Sample publisher. The text was written for this demo and is not a real site.",
+  "docs": { "euclid": { "title": "유클리드 호제법과 최소공배수", "url": "https://example.org/algo-notes/euclid" },
+            "periods": { "title": "주기가 겹치는 문제", "url": "https://example.org/algo-notes/periods" } } }

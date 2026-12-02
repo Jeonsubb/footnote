@@ -1,0 +1,111 @@
+import type { Hex } from "viem";
+
+/** A passage offered by a publisher agent, with everything needed to prove it. */
+export interface Candidate {
+  pid: string; // short id used in prompts, e.g. "P3"
+  slug: string;
+  publisher: string;
+  sourceId: Hex;
+  index: number;
+  doc: string;
+  url: string;
+  text: string;
+  proof: Hex[];
+  score: number;
+  pricePerCitation: bigint;
+}
+
+export interface DraftSentence {
+  text: string;
+  cites: { pid: string; quote: string }[];
+}
+
+export interface Draft {
+  mode: "llm" | "extractive";
+  model?: string;
+  note?: string; // why the model was not used, when it was configured but failed
+  sentences: DraftSentence[];
+}
+
+export interface CheckedCitation {
+  pid: string;
+  slug: string;
+  publisher: string;
+  sourceId: Hex;
+  index: number;
+  url: string;
+  passage: string;
+  quote: string;
+  sentence: number; // index into the answer's sentences
+  proofOk: boolean; // passage is in the content root registered on-chain
+  quoteOk: boolean; // quote appears verbatim in the passage
+  supportOk: boolean; // the passage supports the sentence
+  supportBy: string; // which checker decided, e.g. "judges: a + b" or "lexical 0.71"
+  billable: boolean;
+  reason?: string;
+}
+
+export interface SourceCharge {
+  slug: string;
+  publisher: string;
+  sourceId: Hex;
+  indexes: number[];
+  count: number;
+  pricePerCitation: bigint;
+  amount: bigint;
+  recordTx?: Hex;
+  error?: string;
+}
+
+/** One signed receipt: which passages the payer asked a publisher for. The publisher holds the signature. */
+export interface AccessEntry {
+  slug: string;
+  publisher: string;
+  sourceId: Hex;
+  contentRoot: Hex;
+  chainId: number;
+  ledger: Hex;
+  indexes: number[];
+  issuedAt: number;
+  digest: Hex;
+  nonce?: Hex;
+  /** requested: signed and sent; served: the publisher answered; failed: it did not (the signature was still sent). */
+  status?: "requested" | "served" | "failed";
+  verified?: number[]; // of the signed passages, the ones that arrived and proved against the ledger's root
+  error?: string;
+  reused?: boolean; // signed for an earlier answer; the passages were kept and not requested again
+}
+
+export interface AnswerRecord {
+  id: Hex;
+  question: string;
+  createdAt: string;
+  mode: Draft["mode"];
+  model?: string;
+  note?: string;
+  sentences: DraftSentence[];
+  citations: CheckedCitation[];
+  charges: SourceCharge[];
+  access?: AccessEntry[]; // absent on answers recorded before receipts existed
+  total: bigint;
+  payer: Hex;
+}
+
+export interface SettlementRecord {
+  id: number; // settlement id on the ledger
+  slug: string;
+  publisher: string;
+  sourceId: Hex;
+  amount: bigint;
+  flowId: string;
+  paymentRequestId: string;
+  tokenTotalRaw: bigint;
+  settleTx?: Hex;
+  settleChainId?: number;
+  reportTx: Hex;
+  confirmTx?: Hex;
+  status: "reported" | "confirmed" | "rejected";
+  hspMode: "sim" | "real";
+  createdAt: string;
+  note?: string;
+}

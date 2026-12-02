@@ -1,0 +1,34 @@
+{
+  "name": "footnote",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "An answering agent that pays the sources it actually cited, settled agent-to-agent through HSP on HSK Chain.",
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts",
+    "test:contracts": "cd contracts && forge test",
+    "keys": "tsx scripts/keys.ts",
+    "deploy": "tsx scripts/deploy.ts",
+    "fund": "tsx scripts/fund.ts",
+    "register": "tsx scripts/register.ts",
+    "sim": "tsx src/hsp/sim/server.ts",
+    "publishers": "tsx src/publisher/server.ts",
+    "payer": "tsx src/payer/server.ts",
+    "e2e": "tsx scripts/e2e.ts",
+    "hsp:probe": "tsx scripts/hsp-probe.ts",
+    "hsp:drift": "tsx scripts/hsp-drift.ts"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.13.7",
+    "hono": "^4.6.14",
+    "viem": "^2.21.55"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

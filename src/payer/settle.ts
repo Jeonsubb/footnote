@@ -1,0 +1,644 @@
+/**
+ * Paying a publisher through HSP, one payment intent at a time, with a person approving
+ * before anything is signed and again before it is submitted.
+ * Design: docs/designs/001-real-hsp-and-approval.md
+ */
+import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { getAddress, type Hex } from "viem";
+import { withLedgerLock } from "../chain/lock.ts";
+import { findSettlement, getSettlement, getSource, hspPaymentUsed, reportPayment, tabOf, trustedPayees } from "../chain/ledger.ts";
+import { authorizationUsed, chainReader, findAuthorizationTx, tokenBalance, transferIn } from "../chain/readers.ts";
+import { GatewayShapeError, HspClient, usdToUnits, type ChainToken, type Handoff, type TypedData } from "../hsp/client.ts";
+import { McpError } from "../hsp/mcp.ts";
+import { envOpt, paths, settings } from "../shared/config.ts";
+import { HttpError } from "../shared/http.ts";
+import { invoiceRequestMessage } from "../shared/invoice.ts";
+import { operatorCode } from "../shared/operator.ts";
+import { JsonStore, reviver } from "../shared/store.ts";
+import { discoverPublishers, fetchJson, payerAccount, payerAddress, type PublisherRef } from "./agent.ts";
+import { assertSafeToSign } from "./safety.ts";
+
+export { assertSafeToSign };
+
+export type IntentState = "review" | "expired" | "signing" | "signed" | "submitting" | "submitted" | "stale" | "included" | "reported" | "confirmed" | "disputed" | "dismissed" | "failed";
+
+export interface Check {
+  label: string;
+  ok: true | false | "skipped";
+  detail?: string;
+}
+
+export interface PaymentIntent {
+  id: string;
+  sourceId: Hex;
+  slug: string;
+  publisher: string;
+  amount: bigint; // units owed and invoiced
+  flowId: string;
+  paymentRequestId: string;
+  token: ChainToken;
+  payer: Hex;
+  payTo: Hex;
+  tokenTotalRaw: bigint; // exact token amount to authorise
+  quoteExpiresAt: string;
+  authorization: { nonce: Hex; validAfter: number; validBefore: number };
+  fromBlock: bigint;
+  checks: Check[];
+  eip712: TypedData;
+  handoff: Handoff;
+  signature?: Hex;
+  paymentMandateJson?: string;
+  state: IntentState;
+  txHash?: Hex;
+  settlementId?: number;
+  reportTx?: Hex;
+  confirmTx?: Hex;
+  note?: string;
+  attempts?: number; // no longer counted; kept so older files still load
+  mismatchSince?: string; // first time the authorization was seen used in a transaction that does not pay the recipient
+  usedSince?: string; // first time the authorization was seen used without its event being found
+  /** What the gateway itself last reported for this payment, for the result report. Informational: money decisions come from the chain. */
+  gateway?: { status: string; attributionVerified?: boolean; txHash?: Hex; network?: string; reason?: string; checkedAt: string };
+  /** Why a dispute was raised: chain (the transfer could not be matched), ledger or publisher. Chain disputes are re-checked. */
+  disputeKind?: "chain" | "ledger" | "publisher";
+  hspMode: "sim" | "real";
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** States in which a signature exists (or may exist) that could still move money: no new intent for that source. */
+const BLOCKING: IntentState[] = ["signing", "signed", "submitting", "submitted", "stale", "included", "reported", "disputed"];
+const TERMINAL: IntentState[] = ["expired", "confirmed", "dismissed", "failed"];
+const ZERO_TX = `0x${"0".repeat(64)}` as Hex;
+/** The payment id is shown once nobody can use it to interfere with the quote. */
+const SHOW_PAYMENT_ID: IntentState[] = ["reported", "confirmed", "disputed", "dismissed"];
+
+/** Long hex strings (signatures, signed payloads, hashes) are cut out of anything that is logged. */
+const redact = (text: string): string => text.replace(/0x[0-9a-fA-F]{64,}/g, "0x<redacted>").replace(/[A-Za-z0-9+/=_-]{120,}/g, "<redacted>");
+
+/**
+ * A short, fixed description of a failure for notes and HTTP replies. Gateway output can echo what
+ * we sent (including signed data), so replies and notes carry only the gateway's code, and the log
+ * gets the message with long hex removed.
+ */
+function brief(e: unknown, what: string): string {
+  const detail = e instanceof McpError && e.detail !== undefined ? ` detail=${redact(JSON.stringify(e.detail) ?? "").slice(0, 400)}` : "";
+  console.error(`[settle] ${what}: ${e instanceof Error ? e.constructor.name : typeof e}: ${redact(e instanceof Error ? e.message.split("\n")[0]! : String(e)).slice(0, 300)}${detail}`);
+  if (e instanceof McpError) return e.code !== undefined ? `${what}: gateway code ${e.code}` : e.status ? `${what}: gateway HTTP ${e.status}` : `${what}: gateway error`;
+  if (e instanceof HttpError || e instanceof GatewayShapeError) return `${what}: ${(e as Error).message}`;
+  return `${what}: error (see server log)`;
+}
+
+/** A gateway call during prepare: whatever goes wrong reaches the browser only as a fixed description. */
+async function gateway<T>(what: string, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (e) {
+    if (e instanceof HttpError) throw e;
+    throw new HttpError(502, brief(e, `${what} failed`));
+  }
+}
+
+/** A gateway status is shown only if it looks like one; anything else is not copied into a public note. */
+const shownStatus = (s: string | undefined): string => (s && /^payment-[a-z-]{1,30}$/.test(s) ? s : s === undefined ? "unreachable" : "unrecognised status");
+/** How long a mismatch must persist before a person is asked to look. */
+const disputeWaitMs = () => Number(envOpt("PAYER_DISPUTE_WAIT_S") ?? "900") * 1000;
+
+const intents = new JsonStore<{ list: PaymentIntent[] }>("intents.json", { list: [] });
+const hsp = new HspClient(settings.hspUrl(), "footnote-payer");
+
+export const listIntents = () => intents.get().list;
+/** Reads the intents from disk again, as a restarted process would. */
+export const reloadIntents = () => intents.reload().list;
+export function getIntent(id: string): PaymentIntent {
+  const i = intents.get().list.find((x) => x.id === id);
+  if (!i) throw new HttpError(404, "no such payment intent");
+  return i;
+}
+const msLeft = (i: PaymentIntent) => Date.parse(i.quoteExpiresAt) - Date.now();
+
+/** Compare-and-set of an intent's state, done synchronously so two requests cannot both win. */
+function move(id: string, from: IntentState[], to: IntentState, patch: Partial<PaymentIntent> = {}): PaymentIntent {
+  let moved: PaymentIntent | undefined;
+  intents.update((s) => {
+    const i = s.list.find((x) => x.id === id);
+    if (!i || !from.includes(i.state)) return;
+    Object.assign(i, patch, { state: to, updatedAt: new Date().toISOString() });
+    // signed material is kept only while it is still needed
+    if (to === "included" || to === "reported" || TERMINAL.includes(to) || to === "disputed") {
+      delete i.signature;
+      delete i.paymentMandateJson;
+    }
+    moved = i;
+  });
+  if (!moved) throw new HttpError(409, `payment intent is ${getIntent(id).state}, expected ${from.join(" or ")}`, { intentId: id });
+  return moved;
+}
+
+const patch = (id: string, p: Partial<PaymentIntent>) => intents.update((s) => void Object.assign(s.list.find((x) => x.id === id)!, p, { updatedAt: new Date().toISOString() }));
+
+/** One job at a time per key (a source while preparing, an intent while changing it). */
+const locks = new Map<string, Promise<unknown>>();
+function withLock<T>(key: string, job: () => Promise<T>): Promise<T> {
+  const prev = locks.get(key) ?? Promise.resolve();
+  const run = prev.then(job, job);
+  locks.set(key, run.catch(() => undefined));
+  return run;
+}
+
+/** What the browser may see of an intent. Never the data to sign, the signature or the mandate. */
+export function publicIntent(i: PaymentIntent) {
+  return {
+    id: i.id,
+    sourceId: i.sourceId,
+    slug: i.slug,
+    publisher: i.publisher,
+    amount: i.amount,
+    paymentRequestId: SHOW_PAYMENT_ID.includes(i.state) ? i.paymentRequestId : undefined,
+    token: { network: i.token.network, chainId: i.token.chainId, symbol: i.token.symbol, address: i.token.address, decimals: i.token.decimals },
+    payer: i.payer,
+    payTo: i.payTo,
+    tokenTotalRaw: i.tokenTotalRaw,
+    quoteExpiresAt: i.quoteExpiresAt,
+    authorizationValidBefore: new Date(i.authorization.validBefore * 1000).toISOString(),
+    checks: i.checks,
+    state: i.state,
+    blocking: BLOCKING.includes(i.state),
+    txHash: i.txHash,
+    settlementId: i.settlementId,
+    reportTx: i.reportTx,
+    confirmTx: i.confirmTx,
+    note: i.note,
+    gateway: i.gateway,
+    hspMode: i.hspMode,
+    createdAt: i.createdAt,
+    updatedAt: i.updatedAt,
+  };
+}
+
+/** Token amounts of intents from the last 24 hours that moved or may still move money. */
+function committedToday(excludeId?: string): bigint {
+  const since = Date.now() - 24 * 3600_000;
+  return intents.get().list.filter((i) => i.id !== excludeId && Date.parse(i.createdAt) > since && i.state !== "expired" && i.state !== "failed").reduce((sum, i) => sum + i.tokenTotalRaw, 0n);
+}
+
+function assertPolicy(amount: bigint, excludeId?: string): void {
+  if (amount > settings.maxPerSettlement()) throw new HttpError(422, `policy: ${amount} units exceeds the per-settlement limit`);
+  if (committedToday(excludeId) + amount > settings.maxPerDay()) throw new HttpError(422, "policy: the 24-hour spending limit would be exceeded");
+}
+
+/** The code over merchant name, payer and every trusted recipient, from what is on the ledger right now. */
+export async function currentOperatorCode(): Promise<string> {
+  return operatorCode(settings.merchantName(), payerAddress(), await trustedPayees());
+}
+
+async function assertOperatorConfirmed(): Promise<void> {
+  if (settings.hspMode() !== "real") return;
+  if (settings.operatorConfirmed() !== (await currentOperatorCode())) throw new HttpError(403, "the operator has not confirmed the merchant name, payer and recipients currently on the ledger (see the operator page)");
+}
+
+/** Invoice requests carry a strictly increasing millisecond timestamp; a publisher accepts each one once. */
+let lastIssuedAt = 0;
+function nextIssuedAt(): number {
+  lastIssuedAt = Math.max(Date.now(), lastIssuedAt + 1);
+  return lastIssuedAt;
+}
+
+interface InvoiceReply {
+  flowId: string;
+  paymentRequestId: string;
+  payer: Hex;
+  amount: string;
+}
+
+/** Step A. Locks a quote for what is owed to one source and checks everything. Signs nothing. */
+export function prepareSettlement(sourceId: Hex): Promise<PaymentIntent> {
+  return withLock(`source:${sourceId.toLowerCase()}`, async () => {
+    const publishers = await discoverPublishers(true); // fresh ledger read: payTo may have changed
+    const pub = publishers.find((p) => p.sourceId.toLowerCase() === sourceId.toLowerCase());
+    if (!pub) throw new HttpError(404, "this source is not trusted, not registered, or its agent is unreachable");
+    const payer = payerAddress();
+    const tab = await tabOf(payer, pub.sourceId);
+    const amount = tab.due - tab.reported;
+    if (amount < settings.minSettlement()) throw new HttpError(409, "nothing to settle for this publisher");
+
+    const mine = intents.get().list.filter((i) => i.sourceId.toLowerCase() === pub.sourceId.toLowerCase());
+    const blocking = mine.find((i) => BLOCKING.includes(i.state));
+    if (blocking) throw new HttpError(409, `a payment to this publisher is still in progress (${blocking.state})`, { intentId: blocking.id });
+    for (const r of mine.filter((i) => i.state === "review")) {
+      // an unsigned quote is reused only while it is fresh, for the same amount, and its order is still unpaid
+      if (msLeft(r) > 30_000 && r.amount === amount && !(await hspPaymentUsed(payer, pub.sourceId, r.paymentRequestId))) return r;
+      move(r.id, ["review"], "expired", { note: "quote no longer usable" });
+    }
+
+    await assertOperatorConfirmed();
+    assertPolicy(amount);
+
+    // 1. the receiving agent states its terms as an HSP order
+    const requestInvoice = async (fresh: boolean) => {
+      const issuedAt = nextIssuedAt();
+      const signature = await payerAccount().signMessage({ message: invoiceRequestMessage(pub.sourceId, payer, issuedAt, fresh) });
+      return fetchJson<InvoiceReply>(`${pub.base}/invoice`, { method: "POST", body: JSON.stringify({ payer, issuedAt, signature, fresh }) });
+    };
+    // an order that was already paid, or already has a signature out, must never be quoted again
+    const spent = async (id: string) => (await hspPaymentUsed(payer, pub.sourceId, id)) || intents.get().list.some((i) => i.paymentRequestId === id && i.state !== "review" && i.state !== "expired");
+    let inv = await requestInvoice(["failed", "dismissed"].includes(mine[0]?.state ?? ""));
+    if (await spent(inv.paymentRequestId)) inv = await requestInvoice(true);
+    if (await spent(inv.paymentRequestId)) throw new HttpError(502, "the publisher keeps returning an order that was already used");
+    if (BigInt(inv.amount) !== amount) throw new HttpError(502, `publisher invoiced ${inv.amount} units, the ledger says ${amount}`);
+
+    // 2. read the order back from the gateway and compare it with the ledger; a missing field is a failure
+    await gateway("listing the gateway's tools", () => hsp.assertTools());
+    const order = await gateway("get_order", () => hsp.getOrder(inv.flowId));
+    const checks: Check[] = [];
+    if (order.paymentRequestId !== undefined && order.paymentRequestId !== inv.paymentRequestId) throw new HttpError(502, "the order at the gateway is not the one the publisher named");
+    if (order.merchantName !== undefined && order.merchantName !== settings.merchantName()) throw new HttpError(502, "the order carries a different merchant name; the payment would not be attributed");
+    // a comparison that could not be made is shown as such, not left out
+    checks.push(order.paymentRequestId !== undefined ? { label: "Order at the gateway is the one the publisher named", ok: true } : { label: "Order at the gateway is the one the publisher named", ok: "skipped", detail: "the gateway's reply carries no order id to compare" });
+    checks.push(order.merchantName !== undefined ? { label: "Order carries our merchant name", ok: true, detail: order.merchantName } : { label: "Order carries our merchant name", ok: "skipped", detail: "the gateway's reply carries no merchant name to compare" });
+    if (order.methods.length !== 1 || order.hasModifiers) throw new HttpError(502, "order must have exactly one payment method and no surcharges");
+    checks.push({ label: "Order has one payment method and no surcharges", ok: true });
+    const method = order.methods[0]!;
+    if (getAddress(method.payTo) !== getAddress(pub.onChain.payTo)) throw new HttpError(502, "order pays an address that is not the publisher's payTo on the ledger");
+    checks.push({ label: "Recipient is the payTo registered on the ledger", ok: true, detail: pub.onChain.payTo });
+    if (usdToUnits(order.amountUsd) !== amount) throw new HttpError(502, `order amount ${order.amountUsd} USD differs from what the ledger says is owed`);
+    checks.push({ label: "Order amount equals what the ledger says is owed", ok: true, detail: `${order.amountUsd} USD` });
+    const { tokens } = await gateway("get_chain_config", () => hsp.getChainConfig());
+    const token = tokens.find((t) => t.chainId === method.chainId && getAddress(t.address) === getAddress(method.contract));
+    if (!token) throw new HttpError(502, "order uses a token the gateway's chain config does not list");
+    if (token.protocol !== "eip3009") throw new HttpError(502, `token ${token.symbol} uses ${token.protocol}; only eip3009 tokens are supported`);
+    if (token.decimals !== 6) throw new HttpError(502, `token ${token.symbol} has ${token.decimals} decimals; only 6-decimal dollar tokens are supported`);
+    checks.push({ label: "Token is listed by the gateway", ok: true, detail: `${token.symbol} on ${token.network}` });
+
+    // 3. lock the quote and check exactly what would be signed
+    const prepared = await gateway("prepare_payment", () => hsp.preparePayment({ flowId: inv.flowId, payer, protocol: "eip3009" }));
+    // the gateway repeats recipient, payer and order id next to the data to sign: they must be the ones asked for
+    if (prepared.payTo && getAddress(prepared.payTo) !== getAddress(pub.onChain.payTo)) throw new HttpError(502, "the quote names a recipient other than the publisher's payTo on the ledger");
+    if (prepared.payer && getAddress(prepared.payer) !== getAddress(payer)) throw new HttpError(502, "the quote names a payer other than this agent's wallet");
+    if (prepared.paymentRequestId !== undefined && prepared.paymentRequestId !== inv.paymentRequestId) throw new HttpError(502, "the quote is for an order other than the one the publisher named");
+    if (prepared.paymentRequestId !== undefined) checks.push({ label: "Quote is for the order the publisher named", ok: true });
+    let auth;
+    try {
+      auth = assertSafeToSign(prepared.eip712, { payer, payTo: pub.onChain.payTo, token, amount, tokenTotalRaw: prepared.tokenTotalRaw, maxFee: settings.maxFee(), maxValiditySeconds: settings.maxAuthValidity() });
+    } catch (e) {
+      throw new HttpError(502, (e as Error).message);
+    }
+    assertPolicy(prepared.tokenTotalRaw);
+    const fee = prepared.tokenTotalRaw - amount;
+    checks.push({ label: "Data to sign moves the exact amount from this agent to the recipient", ok: true, detail: fee > 0n ? `includes a network fee of ${fee} units` : "no fee on top" });
+    checks.push({ label: "Authorization expires soon after the quote", ok: true, detail: `valid until ${new Date(auth.validBefore * 1000).toISOString()}` });
+    // informational: a wrong name cannot redirect money, it only makes the signature unusable
+    const domainName = prepared.eip712.domain.name;
+    if (token.name !== undefined && domainName !== undefined) checks.push({ label: "Signing domain names the token as the gateway lists it", ok: String(domainName) === token.name, detail: `${String(domainName)} / ${token.name}` });
+
+    const reader = chainReader(token.chainId);
+    let fromBlock = 0n;
+    if (reader) {
+      const [balance, head] = await Promise.all([tokenBalance(reader, token.address, payer), reader.getBlockNumber()]);
+      fromBlock = head > 5n ? head - 5n : 0n;
+      if (balance < prepared.tokenTotalRaw) throw new HttpError(422, `the paying wallet holds ${balance} ${token.symbol} units, needs ${prepared.tokenTotalRaw}`);
+      checks.push({ label: `Paying wallet holds enough ${token.symbol}`, ok: true });
+    } else {
+      // without a way to read the settlement chain a real payment could not be followed safely
+      if (settings.hspMode() === "real") throw new HttpError(502, `no RPC is configured for chain ${token.chainId}; set RPC_URL_${token.chainId}`);
+      checks.push({ label: `Paying wallet holds enough ${token.symbol}`, ok: "skipped", detail: "no RPC configured for the settlement chain" });
+    }
+    checks.push({ label: "Within the spending policy", ok: true });
+
+    const now = new Date().toISOString();
+    const intent: PaymentIntent = {
+      id: randomBytes(8).toString("hex"),
+      sourceId: pub.sourceId,
+      slug: pub.slug,
+      publisher: pub.name,
+      amount,
+      flowId: inv.flowId,
+      paymentRequestId: inv.paymentRequestId,
+      token,
+      payer,
+      payTo: pub.onChain.payTo,
+      tokenTotalRaw: prepared.tokenTotalRaw,
+      quoteExpiresAt: prepared.quoteExpiresAt && !Number.isNaN(Date.parse(prepared.quoteExpiresAt)) ? new Date(prepared.quoteExpiresAt).toISOString() : new Date(Date.now() + 5 * 60_000).toISOString(),
+      authorization: { nonce: auth.nonce, validAfter: auth.validAfter, validBefore: auth.validBefore },
+      fromBlock,
+      checks,
+      eip712: prepared.eip712,
+      handoff: prepared.handoff,
+      state: "review",
+      hspMode: settings.hspMode(),
+      createdAt: now,
+      updatedAt: now,
+    };
+    intents.update((s) => void s.list.unshift(intent));
+    return intent;
+  });
+}
+
+/** Step B. The person approved: sign exactly what was reviewed and hand it to the gateway. */
+export function approveIntent(id: string): Promise<PaymentIntent> {
+  return withLock(`intent:${id}`, async () => {
+    const i = getIntent(id);
+    if (i.state !== "review") throw new HttpError(409, `payment intent is ${i.state}, expected review`, { intentId: id });
+    if (msLeft(i) < 30_000) {
+      move(id, ["review"], "expired", { note: "quote ran out before approval" });
+      throw new HttpError(409, "the quote ran out; prepare the payment again", { intentId: id });
+    }
+    const siblings = intents.get().list.filter((x) => x.id !== id && x.sourceId === i.sourceId);
+    if (siblings.some((x) => BLOCKING.includes(x.state))) throw new HttpError(409, "another payment to this publisher is in progress");
+    for (const r of siblings.filter((x) => x.state === "review")) move(r.id, ["review"], "expired", { note: "superseded by another approval" });
+    assertPolicy(i.tokenTotalRaw, id);
+    await assertOperatorConfirmed();
+    if (await hspPaymentUsed(i.payer, i.sourceId, i.paymentRequestId)) {
+      move(id, ["review"], "expired", { note: "this order is already reported as paid on the ledger" });
+      throw new HttpError(409, "this order is already reported as paid; prepare the payment again", { intentId: id });
+    }
+    // what is owed must still be what was quoted: a report made elsewhere since prepare is not paid again
+    const tab = await tabOf(i.payer, i.sourceId);
+    if (tab.due - tab.reported !== i.amount) {
+      move(id, ["review"], "expired", { note: "the amount owed on the ledger changed after the quote" });
+      throw new HttpError(409, "the amount owed changed; prepare the payment again", { intentId: id });
+    }
+    // the recipient must still be the one on the ledger: a payTo changed since prepare is not signed for
+    const src = await getSource(i.sourceId);
+    if (!src || getAddress(src.payTo) !== getAddress(i.payTo)) {
+      move(id, ["review"], "expired", { note: "the publisher's payTo on the ledger changed after the quote" });
+      throw new HttpError(409, "the recipient on the ledger changed; prepare the payment again", { intentId: id });
+    }
+    const reader = chainReader(i.token.chainId);
+    if (reader && (await tokenBalance(reader, i.token.address, i.payer)) < i.tokenTotalRaw) throw new HttpError(422, "the paying wallet no longer holds enough to pay");
+
+    move(id, ["review"], "signing"); // from here on a signature may exist: the intent blocks
+    let signature: Hex;
+    try {
+      const { EIP712Domain: _derived, ...types } = i.eip712.types;
+      signature = await payerAccount().signTypedData({ domain: i.eip712.domain, types, primaryType: i.eip712.primaryType, message: i.eip712.message } as never);
+    } catch (e) {
+      move(id, ["signing"], "review", { note: brief(e, "signing failed, nothing was signed") }); // no signature exists
+      throw new HttpError(500, "the data could not be signed; nothing was sent", { intentId: id });
+    }
+    patch(id, { signature });
+    try {
+      const paymentMandateJson = await hsp.finalizePayment({ signature, handoff: i.handoff });
+      return move(id, ["signing"], "signed", { paymentMandateJson });
+    } catch (e) {
+      move(id, ["signing"], "stale", { note: brief(e, "finalize_payment failed after signing") });
+      throw new HttpError(502, "the gateway did not accept the signature; the authorization is being watched until it can no longer be used", { intentId: id });
+    }
+  });
+}
+
+/** Step C. The person approved again: ask the gateway to execute. Returns as soon as the gateway has answered. */
+export function submitIntent(id: string): Promise<PaymentIntent> {
+  return withLock(`intent:${id}`, async () => {
+    const i = move(id, ["signed"], "submitting");
+    if (msLeft(i) < 15_000) {
+      move(id, ["submitting"], "stale", { note: "quote ran out before submission" });
+      throw new HttpError(409, "the quote ran out before submission; the signed authorization is being watched until it can no longer be used", { intentId: id });
+    }
+    try {
+      await hsp.submitPayment(i.paymentMandateJson!);
+      return move(id, ["submitting"], "submitted");
+    } catch (e) {
+      if (e instanceof McpError && e.code !== undefined) {
+        move(id, ["submitting"], "stale", { note: brief(e, "the gateway refused the mandate") });
+        throw new HttpError(502, `the gateway refused the payment (code ${e.code})`, { intentId: id });
+      }
+      // timeout or network error: the gateway may have accepted it; the chain or the gateway will tell
+      return move(id, ["submitting"], "submitted", { note: brief(e, "outcome of submit_payment unknown") });
+    }
+  });
+}
+
+/** Statuses after which the gateway's report no longer changes. */
+const GATEWAY_FINAL = ["payment-finalized", "payment-failed"];
+
+/** Asks the gateway about this payment and keeps what it said on the intent; undefined when it cannot be asked. */
+async function askGateway(i: PaymentIntent) {
+  const pay = await hsp.queryPayment({ flowId: i.flowId, merchantName: settings.merchantName() }).catch(() => undefined);
+  if (pay) patch(i.id, { gateway: { status: shownStatus(pay.status), attributionVerified: pay.attributionVerified, txHash: pay.txHash, network: pay.network?.slice(0, 40), reason: pay.phase === "failed" ? "see the server log" : undefined, checkedAt: new Date().toISOString() } });
+  if (pay?.phase === "failed" && pay.statusReason) console.error(`[settle] gateway reports ${shownStatus(pay.status)} for intent ${i.id}: ${redact(pay.statusReason).slice(0, 300)}`);
+  return pay;
+}
+
+/**
+ * After the money has moved the gateway keeps counting confirmations (included, safe, finalized).
+ * Its last word is kept for the result report; it does not change the intent's state.
+ */
+export async function followGateway(id: string): Promise<PaymentIntent> {
+  const i = getIntent(id);
+  const moved: IntentState[] = ["included", "reported", "confirmed"];
+  if (!moved.includes(i.state) || (i.gateway && GATEWAY_FINAL.includes(i.gateway.status))) return i;
+  if (Date.now() - Date.parse(i.createdAt) > 6 * 3600_000) return i; // not followed forever
+  await askGateway(i);
+  return getIntent(id);
+}
+
+/** The authorization's state and the chain's clock, both read at one block. */
+async function authorizationAt(reader: NonNullable<ReturnType<typeof chainReader>>, i: PaymentIntent): Promise<{ used: boolean; headTime: number }> {
+  const head = await reader.getBlock({ blockTag: "latest" });
+  return { used: await authorizationUsed(reader, i.token.address, i.payer, i.authorization.nonce, head.number), headTime: Number(head.timestamp) };
+}
+
+/** Looks for the transfer on the settlement chain. true: it paid the recipient; false: mined, and it did not; undefined: not known yet. */
+async function transferOnChain(i: PaymentIntent): Promise<{ tx?: Hex; paid: boolean | undefined }> {
+  const reader = chainReader(i.token.chainId);
+  if (!reader) return { paid: undefined };
+  const tx = await findAuthorizationTx(reader, i.token.address, i.payer, i.authorization.nonce, i.fromBlock);
+  if (!tx) return { paid: undefined };
+  return { tx, paid: await transferIn(reader, tx, i.token.address, i.payer, i.payTo, i.tokenTotalRaw) };
+}
+
+/** Moves an intent one step forward from whatever state it is in. Safe to call any number of times. */
+export function advanceIntent(id: string): Promise<PaymentIntent> {
+  return withLock(`intent:${id}`, async () => {
+    const i = getIntent(id);
+    switch (i.state) {
+      case "signing":
+        return move(id, ["signing"], "stale", { note: "interrupted while signing" });
+      case "signed":
+        return msLeft(i) < 15_000 ? move(id, ["signed"], "stale", { note: "quote ran out before submission" }) : i;
+      case "submitting":
+        return move(id, ["submitting"], "submitted", { note: "interrupted during submit_payment; outcome unknown" });
+      case "submitted":
+      case "stale": {
+        const reader = chainReader(i.token.chainId);
+        const queryGateway = () => askGateway(i);
+        if (reader) {
+          // 1. the transfer itself, found by the token's event
+          let found: { tx?: Hex; paid: boolean | undefined } = { paid: undefined };
+          let searchFailed = false;
+          try {
+            found = await transferOnChain(i);
+          } catch (e) {
+            searchFailed = true; // a failed search decides nothing by itself; the nonce below still can
+            patch(id, { note: brief(e, "could not search the settlement chain") });
+          }
+          if (found.tx && found.paid === true) return move(id, [i.state], "included", { txHash: found.tx, note: undefined });
+          if (found.tx && found.paid === undefined) return getIntent(id); // mined, receipt not readable yet: wait
+          if (found.tx && found.paid === false) {
+            // mined and it does not pay the recipient. Only if that stays so for a while is a person asked to look.
+            const since = i.mismatchSince ?? new Date().toISOString();
+            if (Date.now() - Date.parse(since) >= disputeWaitMs()) return move(id, [i.state], "disputed", { txHash: found.tx, disputeKind: "chain", note: "the authorization was used on-chain in a transaction that does not pay the recipient" });
+            patch(id, { mismatchSince: since });
+            return getIntent(id);
+          }
+          // 2. no event found. The nonce, read together with the chain's clock, says whether the signature can still move money.
+          let at: { used: boolean; headTime: number };
+          try {
+            at = await authorizationAt(reader, i);
+          } catch (e) {
+            patch(id, { note: brief(e, "could not read the settlement chain") });
+            return getIntent(id);
+          }
+          if (at.used) {
+            // used (or cancelled) but its event is not visible yet: usually a lagging log index, so wait, and ask a person only much later
+            const since = i.usedSince ?? new Date().toISOString();
+            if (Date.now() - Date.parse(since) >= disputeWaitMs()) return move(id, [i.state], "disputed", { disputeKind: "chain", note: "the authorization is marked used on-chain but no transfer to the recipient was found" });
+            patch(id, { usedSince: since });
+            return getIntent(id);
+          }
+          if (at.headTime > i.authorization.validBefore + 60) {
+            // unused, and expired by the chain's own clock: it can never move money. No event search is needed for this.
+            const pay = await queryGateway();
+            return move(id, [i.state], "failed", { note: `no payment happened (gateway: ${shownStatus(pay?.status)}); the authorization was never used and can no longer be used` });
+          }
+          if (searchFailed) return getIntent(id);
+        }
+        const pay = await queryGateway();
+        if (pay?.phase === "included") {
+          if (reader && pay.txHash && (await transferIn(reader, pay.txHash, i.token.address, i.payer, i.payTo, i.tokenTotalRaw)) === true) return move(id, [i.state], "included", { txHash: pay.txHash, note: undefined });
+          if (!reader && i.hspMode !== "real" && pay.attributionVerified === true) return move(id, [i.state], "included", { txHash: pay.txHash ?? ZERO_TX, note: "settlement chain cannot be read here; relying on the gateway's status" });
+          return i; // the gateway says included; wait until the transfer is visible on-chain
+        }
+        if (!reader) {
+          // without a reader nothing about a real payment is decided here; on the simulator the gateway's word and the local clock are used
+          if (i.hspMode === "real") {
+            patch(id, { note: `the settlement chain cannot be read: set RPC_URL_${i.token.chainId}; nothing is decided until then` });
+            return getIntent(id);
+          }
+          if (pay?.phase === "failed" && Date.now() / 1000 > i.authorization.validBefore + 120) return move(id, [i.state], "failed", { note: `no payment happened (gateway: ${shownStatus(pay.status)}); the authorization can no longer be used` });
+        }
+        if (pay && i.state === "submitted") patch(id, { note: `gateway: ${shownStatus(pay.status)}` });
+        return getIntent(id);
+      }
+      case "disputed": {
+        // a dispute raised because the transfer could not be matched is looked at again: the chain may simply have been slow to show it
+        if (i.disputeKind !== "chain") return i;
+        const found = await transferOnChain(i);
+        if (found.tx && found.paid === true) return move(id, ["disputed"], "included", { txHash: found.tx, disputeKind: undefined, note: "the transfer to the recipient was found after all" });
+        return i;
+      }
+      case "included": {
+        const outcome = await withLedgerLock(async () => {
+          if (await hspPaymentUsed(i.payer, i.sourceId, i.paymentRequestId)) {
+            // our own earlier report whose reply was lost: adopt it only if it is for this very transfer
+            const s = await findSettlement(i.payer, i.sourceId, i.paymentRequestId);
+            return s && s.amount === i.amount && s.settleTx.toLowerCase() === (i.txHash ?? ZERO_TX).toLowerCase() ? { settlementId: s.id } : undefined;
+          }
+          const r = await reportPayment(payerAccount(), { sourceId: i.sourceId, amount: i.amount, paymentRequestId: i.paymentRequestId, settleTx: i.txHash ?? ZERO_TX, settleChainId: i.token.chainId });
+          return { settlementId: r.settlementId, reportTx: r.hash };
+        });
+        if (!outcome) return move(id, ["included"], "disputed", { disputeKind: "ledger", note: "this payment id is already reported on the ledger for a different transfer or amount" });
+        return move(id, ["included"], "reported", outcome);
+      }
+      case "reported": {
+        const st = await getSettlement(i.settlementId!);
+        if (st.status === 2) return move(id, ["reported"], "confirmed");
+        if (st.status === 3) return move(id, ["reported"], "disputed", { disputeKind: "publisher", note: "the publisher rejected the report although the transfer is on-chain" });
+        const pub = (await discoverPublishers()).find((p) => p.sourceId === i.sourceId);
+        if (!pub) {
+          patch(id, { note: "the publisher's agent cannot be reached to confirm; it will be asked again" });
+          return getIntent(id);
+        }
+        const d = await fetchJson<{ outcome: string; tx?: Hex; reason?: string }>(`${pub.base}/confirm`, { method: "POST", body: JSON.stringify({ settlementId: i.settlementId }) }).catch((e) => ({ outcome: "pending", reason: brief(e, "publisher did not answer"), tx: undefined }));
+        if (d.outcome === "confirmed") return move(id, ["reported"], "confirmed", { confirmTx: d.tx, note: undefined });
+        if (d.outcome === "rejected") return move(id, ["reported"], "disputed", { confirmTx: d.tx, disputeKind: "publisher", note: `publisher rejected: ${d.reason ?? ""}` });
+        patch(id, { note: `publisher: ${d.reason ?? "pending"}` });
+        return getIntent(id);
+      }
+      default:
+        return i;
+    }
+  });
+}
+
+/** Advances once; a failure is written on the intent instead of being lost. */
+async function advanceQuietly(id: string): Promise<PaymentIntent> {
+  try {
+    return await advanceIntent(id);
+  } catch (e) {
+    patch(id, { note: brief(e, "could not advance") });
+    return getIntent(id);
+  }
+}
+
+/** Keeps advancing until the intent is settled one way or the other, or the time is up. */
+export async function runIntent(id: string, maxMs = 240_000, everyMs = settings.hspMode() === "real" ? 15_000 : 4_000): Promise<PaymentIntent> {
+  const deadline = Date.now() + maxMs;
+  let i = await advanceQuietly(id);
+  while (!TERMINAL.includes(i.state) && i.state !== "disputed" && i.state !== "review" && i.state !== "signed" && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, everyMs));
+    i = await advanceQuietly(id);
+  }
+  return i;
+}
+
+/**
+ * Background sweep: any intent that is on its way (also after a restart) keeps being advanced,
+ * so money that moved is always reported even if nobody is watching the page.
+ */
+export function startSweeper(everyMs = 20_000): NodeJS.Timeout {
+  const onTheWay: IntentState[] = ["signing", "signed", "submitting", "submitted", "stale", "included", "reported"];
+  let running = false;
+  const timer = setInterval(async () => {
+    if (running) return;
+    running = true;
+    try {
+      for (const i of intents.get().list.filter((x) => onTheWay.includes(x.state) || (x.state === "disputed" && x.disputeKind === "chain"))) await advanceQuietly(i.id);
+      for (const i of intents.get().list.slice(0, 50)) await followGateway(i.id).catch(() => undefined);
+    } finally {
+      running = false;
+    }
+  }, everyMs);
+  timer.unref();
+  return timer;
+}
+
+/**
+ * An operator closes a dispute after sorting it out with the publisher. The amount still counts
+ * toward limits. Closing frees the debt to be paid again, so a dispute about a transfer that could
+ * not be matched is closed only once the chain has been searched again and still shows no payment
+ * to the recipient.
+ */
+export function dismissIntent(id: string): Promise<PaymentIntent> {
+  return withLock(`intent:${id}`, async () => {
+    const i = getIntent(id);
+    if (i.state !== "disputed") throw new HttpError(409, `payment intent is ${i.state}, expected disputed`, { intentId: id });
+    if (i.disputeKind === "chain") {
+      if (!chainReader(i.token.chainId)) throw new HttpError(409, "the settlement chain cannot be read here, so it cannot be ruled out that the recipient was paid", { intentId: id });
+      let found;
+      try {
+        found = await transferOnChain(i);
+      } catch (e) {
+        throw new HttpError(503, brief(e, "the settlement chain could not be searched; try again"), { intentId: id });
+      }
+      if (found.tx && found.paid === true) {
+        move(id, ["disputed"], "included", { txHash: found.tx, disputeKind: undefined, note: "the transfer to the recipient was found after all" });
+        throw new HttpError(409, "the transfer to the recipient is on-chain after all; the payment is being reported instead of dismissed", { intentId: id });
+      }
+      if (found.tx && found.paid === undefined) throw new HttpError(503, "the transaction that used the authorization cannot be read yet; try again", { intentId: id });
+    }
+    return move(id, ["disputed"], "dismissed", { note: "dismissed by the operator" });
+  });
+}
+
+/** Rows for the settlements table: intents that reached the gateway, then rows from before intents existed. */
+export function settlementsView() {
+  const shown: IntentState[] = ["submitted", "stale", "included", "reported", "confirmed", "disputed", "dismissed", "failed"];
+  const rows = intents.get().list.filter((i) => shown.includes(i.state)).map((i) => ({ publisher: i.publisher, amount: i.amount, paymentRequestId: SHOW_PAYMENT_ID.includes(i.state) ? i.paymentRequestId : undefined, settleTx: i.txHash, settleChainId: i.token.chainId, reportTx: i.reportTx, confirmTx: i.confirmTx, status: i.state, hspMode: i.hspMode, createdAt: i.createdAt, note: i.note, gateway: i.gateway, payer: i.payer, payTo: i.payTo, tokenTotalRaw: i.tokenTotalRaw, network: i.token.network, merchantName: settings.merchantName() }));
+  const legacyFile = resolve(paths.var, "settlements.json");
+  const legacy = existsSync(legacyFile) ? ((JSON.parse(readFileSync(legacyFile, "utf8"), reviver) as { list?: Record<string, unknown>[] }).list ?? []) : [];
+  return [...rows, ...legacy];
+}

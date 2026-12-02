@@ -1,0 +1,146 @@
+import { keccak256, stringToBytes, type Hex } from "viem";
+
+/** One citable unit of a source document. */
+export interface Passage {
+  index: number;
+  doc: string; // document slug inside the source
+  url: string; // where a reader can find the original
+  text: string; // canonical text
+  textHash: Hex;
+}
+
+/**
+ * Canonical form used for hashing and for quote matching.
+ * Both sides must produce byte-identical output, so the rules are deliberately few:
+ * Unicode NFC, every whitespace run becomes one space, no leading or trailing space.
+ */
+export function canonical(s: string): string {
+  return s.normalize("NFC").replace(/\s+/gu, " ").trim();
+}
+
+export function textHash(s: string): Hex {
+  return keccak256(stringToBytes(canonical(s)));
+}
+
+const MIN_PASSAGE_CHARS = 12;
+
+/**
+ * Split a markdown document into passages.
+ * - fenced code blocks stay whole (a code listing is cited as one unit)
+ * - headings are dropped (they are navigation, not content)
+ * - prose is split into sentences
+ */
+export function splitDocument(markdown: string): string[] {
+  const out: string[] = [];
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  let prose: string[] = [];
+  let code: string[] | null = null;
+
+  const flushProse = () => {
+    if (prose.length === 0) return;
+    for (const sentence of splitSentences(prose.join(" "))) out.push(sentence);
+    prose = [];
+  };
+
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) {
+      if (code === null) {
+        flushProse();
+        code = [];
+      } else {
+        const block = canonical(code.join("\n"));
+        if (block.length >= MIN_PASSAGE_CHARS) out.push(block);
+        code = null;
+      }
+      continue;
+    }
+    if (code !== null) {
+      code.push(line);
+      continue;
+    }
+    if (/^\s*$/.test(line)) {
+      flushProse();
+      continue;
+    }
+    if (/^\s*#{1,6}\s/.test(line)) {
+      flushProse();
+      continue;
+    }
+    const item = line.match(/^\s*(?:[-*+]|\d+\.)\s+(.*)$/);
+    if (item) {
+      flushProse();
+      for (const sentence of splitSentences(item[1] ?? "")) out.push(sentence);
+      continue;
+    }
+    prose.push(line);
+  }
+  flushProse();
+  return out.filter((p) => p.length >= MIN_PASSAGE_CHARS);
+}
+
+/** Sentence split that works for Korean and English prose. */
+export function splitSentences(text: string): string[] {
+  const t = canonical(text);
+  if (!t) return [];
+  const parts = t.split(/(?<=[.!?。！？])\s+(?=[^\s])/u);
+  return parts.map((p) => p.trim()).filter(Boolean);
+}
+
+export function toPassages(doc: string, url: string, markdown: string, startIndex: number): Passage[] {
+  return splitDocument(markdown).map((text, i) => ({ index: startIndex + i, doc, url, text, textHash: textHash(text) }));
+}
+
+/** True when `quote` appears verbatim inside `passage` after canonicalisation. */
+export function quoteInPassage(quote: string, passage: string): boolean {
+  const q = canonical(quote);
+  return q.length > 0 && canonical(passage).includes(q);
+}
+
+/** Tokens for lexical matching: lower-cased words plus character bigrams for Korean. */
+export function tokens(s: string): string[] {
+  const t = canonical(s).toLowerCase();
+  const words = t.match(/[a-z0-9_]+|[\uac00-\ud7a3]+/gu) ?? [];
+  const out: string[] = [];
+  for (const w of words) {
+    if (/^[a-z0-9_]+$/.test(w)) {
+      if (w.length > 1) out.push(w);
+    } else if (w.length === 1) {
+      out.push(w);
+    } else {
+      for (let i = 0; i < w.length - 1; i++) out.push(w.slice(i, i + 2));
+    }
+  }
+  return out;
+}
+
+/** Share of `a`'s distinct tokens that also occur in `b` (0..1). */
+export function overlap(a: string, b: string): number {
+  const ta = new Set(tokens(a));
+  if (ta.size === 0) return 0;
+  const tb = new Set(tokens(b));
+  let hit = 0;
+  for (const t of ta) if (tb.has(t)) hit++;
+  return hit / ta.size;
+}
+
+/**
+ * Relevance of each text to a query, weighting rare query tokens more than common ones.
+ * IDF is computed over the given texts, so "common" means common in this pool.
+ */
+export function relevance(query: string, texts: string[]): { scores: number[]; weights: Map<string, number>; sets: Set<string>[] } {
+  const q = [...new Set(tokens(query))];
+  const sets = texts.map((t) => new Set(tokens(t)));
+  const n = Math.max(texts.length, 1);
+  const weights = new Map<string, number>();
+  for (const t of q) {
+    const df = sets.reduce((c, s) => c + (s.has(t) ? 1 : 0), 0);
+    if (df > 0) weights.set(t, Math.log(1 + n / df));
+  }
+  const total = [...weights.values()].reduce((a, b) => a + b, 0) || 1;
+  const scores = sets.map((s) => {
+    let sum = 0;
+    for (const [t, w] of weights) if (s.has(t)) sum += w;
+    return sum / total;
+  });
+  return { scores, weights, sets };
+}

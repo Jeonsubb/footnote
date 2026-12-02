@@ -1,0 +1,29 @@
+# 001 review, round 1 (2026-12-02)
+
+Three zero-context reviewers read `001-real-hsp-and-approval.md` (first draft) and the files it references:
+a comprehension check, an antagonistic review, and an implementation-readiness check. Verdict of the readiness
+check: **NO-GO**. The findings below are merged across the three reports; "Decision" is what the design now says.
+
+| # | Finding | Severity | Decision |
+|---|---|---|---|
+| 1 | Settle endpoints are public, `registerSource` is permissionless and the payer trusts every on-chain `uri`: anyone can register a source with their own `payTo`, run up a tab through `/api/ask`, approve and submit. The `uri` is also an SSRF vector. | high | Adopted. The payer only discovers, cites and pays sources on an allowlist. Settle routes need an operator token (mandatory in real mode). |
+| 2 | An expired or failed intent leaves a signed EIP-3009 authorization that the gateway already holds and that stays valid until `validBefore`; a new prepare would sign a second one for the same debt. | high | Adopted. Once signed, an intent blocks new intents for that publisher until its authorization is used or can no longer be used. Authorizations valid for longer than a configured maximum are not signed. |
+| 3 | Only `submitted` blocks a second payment. `included` with a failed ledger report, or a crash between `submit_payment` and the state write, reopens the tab. | high | Adopted. `submitting` is written before the call; every non-terminal state after signing blocks. An ambiguous submit result is queried, never marked failed. |
+| 4 | No per-intent lock: two approves or submits race. | high | Adopted. State changes are compare-and-set inside one synchronous store update before any await. |
+| 5 | The publisher rejects when it cannot find the receipt yet (RPC lag). Rejection is irreversible and makes the payer pay again. `/confirm` is public, so anyone can trigger it early. | high | Adopted. "Cannot verify yet" answers pending. Rejection needs a positive reason. If the gateway says paid and the publisher rejected, the intent becomes `disputed` and blocks. |
+| 6 | Safety checks fail open (`if (field && ...)`, "when present", "when it has an RPC"). `find()` takes the first match for generic keys. | high | Adopted. Order checks read named fields and a missing field is an error. `attribution_verified` must be `true`. Generic keys `to`, `from` are no longer searched. |
+| 7 | `query_payment` is only documented to return `status`, `attribution_verified` and the merchant name; the transaction hash and payee were assumed. | high | Adopted. If the gateway gives no transaction hash, the payer finds the transfer on-chain by the token's `AuthorizationUsed(payer, nonce)` event and verifies from, to and value. Nothing is reported without a transaction. |
+| 8 | `submitted`, `reported` and `included` have no way forward after a timeout. | high | Adopted. One `advance` function moves an intent from whatever state it is in; `resume` calls it. |
+| 9 | Gateway errors returned as `{code != 0}` without the MCP error flag are not treated as errors; sessions are never re-established. | high | Adopted. Any envelope with a non-zero `code` throws a typed error; the client re-handshakes once on a session error. |
+| 10 | A five-minute quote cannot cover preparing all publishers at once, two clicks each, polling and the ledger writes; the long request also exceeds the proxy timeout. | medium | Adopted. One publisher is prepared at a time. Submit returns at once and the UI polls. Only ledger writes are serialized. |
+| 11 | "Prepare again creates a new order" contradicts `invoice()`, which reuses the open invoice for two hours. `/statement` publishes flow ids. | medium | Adopted. After expiry the same order is prepared again on purpose. After a failure the payer asks for a fresh order. Flow ids are no longer published. |
+| 12 | The operator confirmation omits the recipients; `payTo` can change later; anyone can trigger `create_order` through public `/invoice`. | medium | Adopted. The confirmation code covers merchant name, payer and every recipient, and is recomputed from the ledger at prepare. `/invoice` needs the payer's signature. |
+| 13 | A publisher can overcharge: fee allowance is 11x on a one-cent tab, and extra `method_data` or `modifiers` are not refused. | medium | Adopted. Exactly one payment method, no modifiers, token taken from the order. The review card shows what is owed next to the exact amount to be signed. |
+| 14 | Spending limits ignore intents that are prepared but not yet reported, and are not rechecked at approval. | medium | Adopted. Open intents reserve their amount; limits are rechecked at approval. |
+| 15 | The simulator still differs: `get_order` shape, synchronous submit, mandate JSON shape, no quote expiry. | medium | Adopted. |
+| 16 | `signature` and `paymentMandateJson` would leak through the API and stay on disk. | medium | Adopted. Responses use an explicit field list; both are wiped once they are no longer needed. |
+| 17 | The settlement id is read before the report transaction and can be wrong. | medium | Adopted. It is decoded from the `PaymentReported` event. |
+| 18 | `quoteExpiresAt` may be undefined, so an intent never expires. | medium | Adopted. Defaults to prepare time plus five minutes; approval and submit need a margin. |
+| 19 | The EIP-712 domain version and `validAfter` are not checked; balance is read once. | low | Adopted (version, `validAfter`, balance recheck at approval). Domain name is not compared: the chain config's token name is a display name. |
+| 20 | `fit()` forwards unknown keys and remaps `payer` to other names. | low | Adopted. Aliases removed; a key the tool schema does not declare is an error. |
+| 21 | Terms used before definition (cart mandate, quote, attribution, handoff); "tab" vs outstanding; routes written as `{publisher}/invoice`. | low | Adopted in the rewrite. |

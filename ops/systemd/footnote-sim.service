@@ -1,0 +1,15 @@
+[Unit]
+Description=Footnote sim
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/footnote
+ExecStart=/usr/bin/node --import tsx src/hsp/sim/server.ts
+Restart=always
+RestartSec=3
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=multi-user.target

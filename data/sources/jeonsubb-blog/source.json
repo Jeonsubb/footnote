@@ -1,0 +1,11 @@
+{
+  "name": "전섭의 블로그",
+  "site": "https://www.jeonsubb.com",
+  "note": "Adapted from the project owner's own post. Notes and code comments were turned into full sentences; the content is his.",
+  "docs": {
+    "gcd-lcm": {
+      "title": "GCD, LCM",
+      "url": "https://www.jeonsubb.com/blog/gcd-lcm"
+    }
+  }
+}
