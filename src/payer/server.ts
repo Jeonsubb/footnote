@@ -11,7 +11,7 @@ import { envOpt, paths, settings } from "../shared/config.ts";
 import { clientIp, HttpError, RateLimiter } from "../shared/http.ts";
 import { toJson } from "../shared/store.ts";
 import { ask, auditAnswer, discoverPublishers, getAnswer, hspStatus, ledgerRows, listAnswers, payerAddress } from "./agent.ts";
-import { approveIntent, advanceIntent, currentOperatorCode, dismissIntent, listIntents, prepareSettlement, publicIntent, runIntent, settlementsView, startSweeper, submitIntent } from "./settle.ts";
+import { approveIntent, advanceIntent, currentOperatorCode, dismissIntent, releaseIntent, listIntents, prepareSettlement, publicIntent, runIntent, settlementsView, startSweeper, submitIntent } from "./settle.ts";
 
 const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon" };
 
@@ -119,6 +119,11 @@ export function buildPayerApp(): Hono {
     const body = await settleBody(c);
     if (!body.id) throw new HttpError(400, "id is required");
     return json(c, publicIntent(await dismissIntent(body.id)));
+  });
+  app.post("/api/settle/release", async (c) => {
+    const body = await settleBody(c);
+    if (!body.id) throw new HttpError(400, "id is required");
+    return json(c, publicIntent(await releaseIntent(body.id)));
   });
   app.get("/api/settle/intents", (c) => json(c, listIntents().slice(0, 50).map(publicIntent)));
   app.get("/api/settlements", (c) => json(c, settlementsView().slice(0, 50)));

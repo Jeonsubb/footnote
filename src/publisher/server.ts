@@ -13,9 +13,10 @@ import { getAddress, isAddress, verifyMessage, type Hex } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
 import { accountFromEnv } from "../chain/client.ts";
 import { chainReader, transferIn } from "../chain/readers.ts";
-import { confirmPayment, getSettlement, getSource, paymentIdHash, rejectPayment, tabOf, trustedPayees } from "../chain/ledger.ts";
+import { answerPayerOf, citedOnChain, confirmPayment, getSettlement, getSource, paymentIdHash, rejectPayment, tabOf, trustedPayees } from "../chain/ledger.ts";
 import { buildCartMandate, HspClient, type ChainToken } from "../hsp/client.ts";
 import { envOpt, PUBLISHERS, settings, type PublisherConfig } from "../shared/config.ts";
+import { answerIdOf } from "../shared/answer-id.ts";
 import { clientIp, HttpError, jsonObject, RateLimiter } from "../shared/http.ts";
 import { invoiceRequestMessage } from "../shared/invoice.ts";
 import { operatorCode } from "../shared/operator.ts";
@@ -63,6 +64,8 @@ const MAX_STORED_RECEIPTS = 5000;
 const MAX_RECEIPTS_PER_PAYER = 600;
 const RECEIPT_WINDOW_S = 300; // how old a receipt may be
 const RECEIPT_FUTURE_S = 30; // how far ahead of this server's clock
+const MAX_AUDIT_TEXT = 20_000; // characters of answer text an audit will compare
+const MAX_AUDIT_LOOKUPS = 64; // reproduced passages looked up on the ledger per audit
 
 interface Decision {
   outcome: "confirmed" | "rejected" | "pending";
@@ -143,9 +146,9 @@ class Publisher {
     return `${text.slice(0, Math.min(24, Math.floor(text.length * 0.4)))}…`;
   }
 
-  /** The root registered on the ledger for this source, re-read at most once a minute unless `force`. */
+  /** The root registered on the ledger for this source, re-read at most every PUBLISHER_ROOT_CACHE_S (30) seconds unless `force`. */
   private async ledgerRoot(force = false): Promise<Hex | undefined> {
-    if (force || !this.registeredRoot || Date.now() - this.registeredRoot.at > 60_000) this.registeredRoot = { at: Date.now(), root: (await getSource(this.corpus.sourceId))?.contentRoot };
+    if (force || !this.registeredRoot || Date.now() - this.registeredRoot.at > Number(envOpt("PUBLISHER_ROOT_CACHE_S") ?? "30") * 1000) this.registeredRoot = { at: Date.now(), root: (await getSource(this.corpus.sourceId))?.contentRoot };
     return this.registeredRoot.root;
   }
 
@@ -314,12 +317,15 @@ class Publisher {
     const reader = chainReader(Number(st.settleChainId));
     const zeroTx = /^0x0+$/.test(st.settleTx);
     if (reader && !zeroTx) {
-      const arrived = await transferIn(reader, st.settleTx, inv.token.address, st.payer, payTo, inv.amount);
-      checks.transferOnChain = arrived === undefined ? "receipt not available yet" : arrived;
-      if (arrived === undefined) return pending("the reported transaction is not visible yet");
+      const depth = settings.publisherMinConfirmations();
+      const arrived = await transferIn(reader, st.settleTx, inv.token.address, st.payer, payTo, inv.amount, depth);
+      checks.transferOnChain = arrived === undefined ? "not visible, or not deep enough yet" : arrived;
+      if (arrived === undefined) return pending(depth > 1 ? `the reported transaction is not visible yet or not ${depth} blocks deep` : "the reported transaction is not visible yet");
       if (!arrived) {
         // rejection is final, so it needs proof of non-payment: a mined transaction with no transfer at all
-        if (await transferIn(reader, st.settleTx, inv.token.address, st.payer, payTo, 1n)) return pending("a transfer arrived but for less than the order; needs a person");
+        const some = await transferIn(reader, st.settleTx, inv.token.address, st.payer, payTo, 1n, depth);
+        if (some === undefined) return pending("the reported transaction could not be read again");
+        if (some) return pending("a transfer arrived but for less than the order; needs a person");
         return reject("the reported transaction contains no transfer from the payer to this publisher");
       }
       const reused = this.invoices.get().list.some((i) => i.settleTx?.toLowerCase() === st.settleTx.toLowerCase() && i.paymentIdHash !== st.hspPaymentId);
@@ -332,27 +338,57 @@ class Publisher {
     if (!pay) return pending("the gateway could not be reached");
     if (pay.phase === "failed") return reject(`gateway reports ${pay.status}`);
     if (pay.phase !== "included") return pending(`gateway reports ${pay.status}`);
+    // without the chain to look at, a payment that is merely in a block is not acted on against the real gateway
+    if (settings.hspMode() === "real" && pay.status === "payment-included") return pending("gateway reports payment-included; waiting for payment-safe");
     if (pay.attributionVerified !== true) return pending("gateway does not attribute this payment to our merchant name");
     return confirm();
   }
 
   /**
-   * Audit: given a published answer and the passages the payer recorded (by the hash of their
-   * text, so it holds across content versions), find this publisher's passages that the answer
-   * reproduces, say which of them were not recorded, and for each say whether (and when) this
+   * Audit of a published answer against this publisher's content: which passages the answer
+   * reproduces, which of them were not recorded as cited, and for each whether (and when) the
    * payer signed a receipt for that text.
+   *
+   * When the answer itself is given (question, sentences, time) nothing is taken on the caller's
+   * word: the answer id is recomputed from it, and who recorded citations for that id and which
+   * passages they recorded are read from the ledger. The older form, a text plus the caller's own
+   * list of recorded passages, is still accepted and marked as such.
    */
-  audit(answerText: string, recorded: { index: number; textHash?: Hex }[], payer?: Hex) {
-    const text = canonical(answerText);
+  async audit(input: { answer?: { question: string; sentences: { text: string; cites: { pid: string; quote: string }[] }[]; createdAt: string }; answerText?: string; recorded?: { index: number; textHash?: Hex }[]; payer?: Hex }) {
+    const text = canonical(input.answer ? input.answer.sentences.map((s) => s.text).join(" ") : (input.answerText ?? ""));
+    if (text.length > MAX_AUDIT_TEXT) throw new HttpError(400, `the answer is longer than ${MAX_AUDIT_TEXT} characters`);
     const sentences = text.split(/(?<=[.!?])\s+/u).filter((s) => s.length >= 20).slice(0, 300);
     const used = this.corpus.passages.filter((p) => {
       if (p.text.length < 20) return false;
       if (text.includes(p.text)) return true;
       return sentences.some((s) => overlap(p.text, s) >= 0.85 && overlap(s, p.text) >= 0.85);
     });
-    const recHashes = new Set(recorded.flatMap((r) => (r.textHash ? [r.textHash.toLowerCase()] : [])));
-    const recIndexes = new Set(recorded.flatMap((r) => (r.textHash ? [] : [r.index]))); // callers that send bare numbers mean the current version
-    const isRecorded = (p: { index: number; textHash: Hex }) => recHashes.has(p.textHash.toLowerCase()) || recIndexes.has(p.index);
+
+    let basis: "ledger" | "caller";
+    let answerId: Hex | undefined;
+    let payer = input.payer;
+    let isRecorded: (p: { index: number; textHash: Hex }) => boolean;
+    if (input.answer) {
+      basis = "ledger";
+      answerId = answerIdOf(input.answer.question, input.answer.sentences, input.answer.createdAt);
+      const onChain = new Map<number, boolean>();
+      try {
+        payer = await answerPayerOf(answerId); // undefined: nobody recorded anything under this answer
+        // one read per reproduced passage, a few at a time; an answer reproduces a handful of passages, and the rest are not looked up
+        const look = payer ? used.slice(0, MAX_AUDIT_LOOKUPS) : [];
+        for (let k = 0; k < look.length; k += 8) await Promise.all(look.slice(k, k + 8).map(async (p) => void onChain.set(p.index, await citedOnChain(answerId!, this.corpus.sourceId, p.index))));
+      } catch (e) {
+        console.error(`[publisher] audit could not read the ledger: ${(e as Error).message.split("\n")[0]!.slice(0, 200)}`);
+        throw new HttpError(503, "the ledger could not be read; try again");
+      }
+      isRecorded = (p) => onChain.get(p.index) === true;
+    } else {
+      basis = "caller";
+      const recorded = input.recorded ?? [];
+      const recHashes = new Set(recorded.flatMap((r) => (r.textHash ? [r.textHash.toLowerCase()] : [])));
+      const recIndexes = new Set(recorded.flatMap((r) => (r.textHash ? [] : [r.index]))); // bare numbers mean the current version
+      isRecorded = (p) => recHashes.has(p.textHash.toLowerCase()) || recIndexes.has(p.index);
+    }
     const mine = payer ? this.receipts.get().list.filter((r) => r.payer === payer) : [];
     /** The earliest receipt of this payer that covers a passage text. */
     const evidence = (hash: Hex) => {
@@ -360,11 +396,15 @@ class Publisher {
       return { issuedAt: own?.issuedAt ?? null, receiptDigest: own?.digest ?? null };
     };
     return {
-      recorded: recorded.length,
+      basis, // ledger: read from the chain under the recomputed answer id; caller: the list the caller sent
+      answerId,
+      payer: payer ?? null,
+      recorded: used.filter(isRecorded).length,
       reproduced: used.map((p) => p.index),
       unrecorded: used.filter((p) => !isRecorded(p)).map((p) => ({ index: p.index, preview: this.preview(p.text) })),
       ok: used.every(isRecorded),
-      // per reproduced passage: was it recorded, and did this payer sign for it (with which receipt, dated when)
+      lookedUp: basis === "ledger" ? Math.min(used.length, MAX_AUDIT_LOOKUPS) : undefined,
+      // per reproduced passage: was it recorded, and did the payer sign for it (with which receipt, dated when)
       passages: used.map((p) => ({ index: p.index, recorded: isRecorded(p), ...evidence(p.textHash) })),
       signedFor: payer ? new Set(mine.flatMap((r) => r.textHashes)).size : undefined,
     };
@@ -381,7 +421,12 @@ export function buildPublisherApp(): Hono {
     if (!p) throw new HttpError(404, "unknown publisher");
     return p;
   };
-  app.onError((e, c) => json(c, { error: e.message }, e instanceof HttpError ? e.status : 500));
+  app.onError((e, c) => {
+    if (e instanceof HttpError) return json(c, { error: e.message }, e.status);
+    // anything else (an RPC error can carry the node's address and the request) is logged, not passed on
+    console.error(`[publisher] ${c.req.method} ${c.req.path}: ${e.message.split("\n")[0]!.slice(0, 300)}`);
+    return json(c, { error: "internal error" }, 500);
+  });
   app.use("*", bodyLimit({ maxSize: 256 * 1024, onError: (c) => c.json({ error: "request body too large" }, 413) }));
   const ip = clientIp;
   const limiter = new RateLimiter();
@@ -429,9 +474,20 @@ export function buildPublisherApp(): Hono {
     return json(c, r, r.outcome === "pending" ? 202 : 200);
   });
   app.post("/pub/:slug/audit", async (c) => {
-    if (!allow(`audit:${ip(c)}`, 60, 10 * 60_000)) throw new HttpError(429, "too many audits, please slow down");
-    const body = (await jsonObject(c)) as { answerText?: unknown; recorded?: unknown; payer?: unknown };
-    if (typeof body.answerText !== "string" || !body.answerText) throw new HttpError(400, "answerText is required");
+    if (!allow(`audit:${ip(c)}`, 30, 10 * 60_000)) throw new HttpError(429, "too many audits, please slow down");
+    const body = (await jsonObject(c)) as { answer?: unknown; answerText?: unknown; recorded?: unknown; payer?: unknown };
+    const p = get(c.req.param("slug"));
+    if (body.answer !== undefined) {
+      // the answer as published: question, sentences with their citations, and the time it was written
+      const a = body.answer as { question?: unknown; sentences?: unknown; createdAt?: unknown } | null;
+      const okSentence = (s: unknown): s is { text: string; cites: { pid: string; quote: string }[] } => {
+        const o = s as { text?: unknown; cites?: unknown } | null;
+        return !!o && typeof o.text === "string" && o.text.length <= 4000 && Array.isArray(o.cites) && o.cites.length <= 20 && o.cites.every((x: unknown) => !!x && typeof (x as { pid?: unknown }).pid === "string" && typeof (x as { quote?: unknown }).quote === "string");
+      };
+      if (!a || typeof a.question !== "string" || typeof a.createdAt !== "string" || !Array.isArray(a.sentences) || a.sentences.length === 0 || a.sentences.length > 60 || !a.sentences.every(okSentence)) throw new HttpError(400, "answer must be { question, sentences: [{ text, cites: [{ pid, quote }] }], createdAt }");
+      return json(c, await p.audit({ answer: { question: a.question, sentences: a.sentences, createdAt: a.createdAt } }));
+    }
+    if (typeof body.answerText !== "string" || !body.answerText) throw new HttpError(400, "answer or answerText is required");
     if (body.answerText.length > 20_000) throw new HttpError(400, "answerText is too long");
     if (body.payer !== undefined && (typeof body.payer !== "string" || !isAddress(body.payer))) throw new HttpError(400, "payer must be an address");
     // each recorded passage is a number (index in the current version) or { index, textHash }
@@ -440,7 +496,7 @@ export function buildPublisherApp(): Hono {
       const o = r as { index?: unknown; textHash?: unknown } | null;
       return o && typeof o === "object" && Number.isInteger(o.index) ? [{ index: o.index as number, textHash: isBytes32(o.textHash) ? o.textHash : undefined }] : [];
     });
-    return json(c, get(c.req.param("slug")).audit(body.answerText, recorded, body.payer ? getAddress(body.payer as string) : undefined));
+    return json(c, await p.audit({ answerText: body.answerText, recorded, payer: body.payer ? getAddress(body.payer as string) : undefined }));
   });
   app.get("/pub/:slug/statement", async (c) => {
     const p = get(c.req.param("slug"));

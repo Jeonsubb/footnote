@@ -20,6 +20,7 @@
  *   SIM_FINALIZE_CODE      finalize_payment answers with this error code
  *   SIM_SUBMIT_CODE        submit_payment answers with this error code and executes nothing
  *   SIM_SUBMIT_HTTP_ERROR  accept: execute, then answer HTTP 502; drop: answer HTTP 502 and execute nothing
+ *   SIM_HIDE_ECHOES=1      prepare_payment does not repeat recipient, payer and order id next to the data to sign
  *   SIM_ECHO_ARGS=1        simulated refusals repeat the arguments they were given in the error text, as a real gateway might
  */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -231,9 +232,7 @@ const tools: Record<string, { description: string; inputSchema: object; run: (a:
       return {
         flow_id: o.flow_id,
         token_total_raw: total,
-        pay_to: o.pay_to,
-        payer: authorization.from,
-        payment_request_id: o.payment_request_id,
+        ...(envOpt("SIM_HIDE_ECHOES") === "1" ? {} : { pay_to: o.pay_to, payer: authorization.from, payment_request_id: o.payment_request_id }),
         gas_fee_advanced: feeUnits() === 0n,
         gas_fee: feeUnits().toString(),
         quote_expires_at,

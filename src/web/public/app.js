@@ -61,9 +61,11 @@ function intentCard(i) {
         ? `<button data-act="submit" data-id="${i.id}">Submit payment</button> <span class="small">signed; quote valid for ${left}s</span>`
         : i.state === "disputed"
           ? `<button class="plain" data-act="dismiss" data-id="${i.id}">Dismiss</button>`
-          : i.blocking
-            ? `<button class="plain" data-act="resume" data-id="${i.id}">Check again</button>`
-            : "";
+          : i.state === "reported" && i.blocking
+            ? `<button class="plain" data-act="resume" data-id="${i.id}">Check again</button> <button class="plain" data-act="release" data-id="${i.id}" title="Let new payments to this publisher go ahead; this one stays watched until the publisher decides">Release</button>`
+            : i.blocking
+              ? `<button class="plain" data-act="resume" data-id="${i.id}">Check again</button>`
+              : "";
   return `<div class="card" data-intent="${i.id}">
     <div class="row" style="margin:0 0 8px"><div class="src">Payment to ${esc(i.publisher)}</div>${stateTag(i.state)}</div>
     <dl class="kv">
@@ -150,7 +152,7 @@ function otherChainTx(chainId, hash) {
 function gatewayLine(s) {
   if (!s.gateway) return "";
   const who = s.gateway.attributionVerified === true ? ` · attributed to ${esc(s.merchantName ?? "our team")}` : s.gateway.attributionVerified === false ? " · not attributed to our team name" : "";
-  return `<div class="small">gateway: ${esc(s.gateway.status)}${who}</div>`;
+  return `<div class="small">gateway: ${esc(s.gateway.status)}${who}${s.id ? ` · <a href="#/p/${esc(s.id)}">result</a>` : ""}</div>`;
 }
 
 function settlementsHtml(list) {
@@ -182,7 +184,7 @@ async function askView() {
         const msg = btn.dataset.id ? document.querySelector(`[data-msg="${btn.dataset.id}"]`) : document.getElementById("settle-msg");
         btn.disabled = true;
         msg.className = "msg";
-        msg.textContent = { prepare: "Asking the publisher for its order, reading it back from the gateway, locking a quote…", approve: "Signing and handing the signature to the gateway…", submit: "Submitting…", resume: "Checking…", dismiss: "" }[act];
+        msg.textContent = { prepare: "Asking the publisher for its order, reading it back from the gateway, locking a quote…", approve: "Signing and handing the signature to the gateway…", submit: "Submitting…", resume: "Checking…", dismiss: "", release: "" }[act] ?? "";
         try {
           await api(`/api/settle/${act}`, { body: act === "prepare" ? { sourceId: btn.dataset.source } : { id: btn.dataset.id } });
         } catch (e) {
@@ -240,16 +242,60 @@ async function receiptView(id) {
     out.innerHTML = '<p class="msg">Asking…</p>';
     try {
       const rows = await api(`/api/answers/${id}/audit`, { body: {} });
+      const basis = (r) => (r.basis === "ledger" ? "recomputed the answer id and read the recorded citations from the ledger" : r.basis === "caller" ? "compared with the list of recorded citations this agent sent (an answer from before the ledger form)" : "");
       const signed = (r) => {
         const n = (r.passages ?? []).filter((p) => p.issuedAt !== null).length;
         return (r.passages ?? []).length ? `${n} of ${r.passages.length} signed for` : "";
       };
-      out.innerHTML = `<table style="margin-top:10px"><thead><tr><th>Publisher</th><th class="num">Recorded</th><th class="num">Reproduced in the answer</th><th>Result</th></tr></thead><tbody>${rows.map((r) => `<tr><td>${esc(r.publisher)}</td><td class="num">${r.recorded.length}</td><td class="num">${(r.reproduced ?? []).length}<div class="small">${signed(r)}</div></td><td>${r.error ? `<span class="tag wait">unreachable</span>` : r.ok ? '<span class="tag ok">nothing unrecorded</span>' : `<span class="tag no">${r.unrecorded.length} unrecorded</span><div class="small">${r.unrecorded.map((u) => `passage #${u.index}: ${esc(u.preview)}`).join("<br>")}</div>`}</td></tr>`).join("")}</tbody></table>`;
+      const verdict = (r) => {
+        if (r.error) return '<span class="tag wait">unreachable</span>';
+        if (r.answerIdMatches === false) return '<span class="tag no">another answer id</span><div class="small">the publisher did not arrive at this answer\'s id</div>';
+        if (r.payerMatches === false) return `<span class="tag no">recorded by another address</span><div class="small mono">${esc(r.payer ?? "nobody")}</div>`;
+        return r.ok ? '<span class="tag ok">nothing unrecorded</span>' : `<span class="tag no">${r.unrecorded.length} unrecorded</span><div class="small">${r.unrecorded.map((u) => `passage #${u.index}: ${esc(u.preview)}`).join("<br>")}</div>`;
+      };
+      out.innerHTML = `<table style="margin-top:10px"><thead><tr><th>Publisher</th><th class="num">Reproduced in the answer</th><th class="num">Of those, recorded</th><th>Result</th></tr></thead><tbody>${rows.map((r) => `<tr><td>${esc(r.publisher)}<div class="small">${esc(basis(r))}</div></td><td class="num">${(r.reproduced ?? []).length}<div class="small">${signed(r)}</div></td><td class="num">${r.recordedByPublisher ?? ""}</td><td>${verdict(r)}</td></tr>`).join("")}</tbody></table>`;
     } catch (e) {
       out.innerHTML = `<p class="msg err">${esc(e.message)}</p>`;
     }
     ev.target.disabled = false;
   });
+}
+
+// One payment as the organisers' guide asks it to be reported, followed by what happened on the ledger.
+async function resultView(id) {
+  const intents = await api("/api/settle/intents");
+  const i = intents.find((x) => x.id === id);
+  // a value the gateway returned is shown as such; otherwise the agent's own record, marked
+  const fromGateway = (theirs, ours) => (theirs ? `<span class="mono">${esc(theirs)}</span>${ours && theirs.toLowerCase() !== ours.toLowerCase() ? ' <span class="small">differs from the agent\'s record</span>' : ""}` : `<span class="mono">${esc(ours)}</span> <span class="small">from the agent's record; the gateway has not returned it</span>`);
+  if (!i) {
+    view.innerHTML = `<h1>Payment</h1><p class="msg err">No such payment among the last 50.</p>`;
+    return;
+  }
+  const g = i.gateway;
+  const na = '<span class="small">unavailable</span>';
+  const settleTx = i.txHash ? (i.token.chainId !== status.chain.id ? otherChainTx(i.token.chainId, i.txHash) : tx(i.txHash)) : na;
+  view.innerHTML = `<h1>Payment</h1><p class="lead">What the HSP gateway reported for this payment, and what was recorded on the ledger on HSK Chain.</p>
+    <div class="card"><div class="row" style="margin:0 0 8px"><div class="src">HSP Agentic Payment${i.hspMode === "sim" ? " (local simulator)" : " (QA gateway)"}</div>${stateTag(i.state)}</div>
+    <dl class="kv">
+      <dt>Payment status</dt><dd>${g ? `<span class="mono">${esc(g.status)}</span> <span class="small">as of ${when(g.checkedAt)}</span>` : na}${g?.refusedCode !== undefined ? `<div class="small">Since ${when(g.refusedAt)} the gateway answers this question with error code ${esc(g.refusedCode)} instead of a status; the status above is the last one it gave.</div>` : ""}</dd>
+      <dt>Hackathon team</dt><dd>${esc(i.merchantName ?? "")} <span class="small">the name the order was created under</span></dd>
+      <dt>Team attribution verified</dt><dd>${g && g.attributionVerified !== undefined ? esc(String(g.attributionVerified)) : na}</dd>
+      <dt>Network</dt><dd>${g?.network ? esc(g.network) : `${esc(i.token.network)} <span class="small">from the order; the gateway's status reply did not name it</span>`}</dd>
+      <dt>Raw authorization amount</dt><dd><span class="mono">${esc(i.tokenTotalRaw)}</span> <span class="small">raw units (${tokenAmount(i.tokenTotalRaw, i.token)}), as quoted by the gateway and signed; the amount authorised, for a debt of ${usd(i.amount)}</span></dd>
+      <dt>Recipient address</dt><dd>${fromGateway(g?.payTo, i.payTo)}</dd>
+      <dt>Payer address</dt><dd>${fromGateway(g?.payer, i.payer)}</dd>
+      <dt>Transaction hash</dt><dd>${settleTx} <span class="small">${!i.txHash ? "" : !g?.txHash ? "found on the settlement chain by the agent; the gateway has not named one" : g.txHash.toLowerCase() === i.txHash.toLowerCase() ? "named by the gateway and found on the settlement chain" : "found on the settlement chain; the gateway names a different transaction"}</span></dd>
+      <dt>Order</dt><dd>${i.paymentRequestId ? `<span class="mono">${esc(i.paymentRequestId)}</span>` : na}</dd>
+    </dl></div>
+    <h2>On the ledger</h2>
+    <div class="card"><dl class="kv">
+      <dt>Publisher</dt><dd>${esc(i.publisher)}</dd>
+      <dt>Reported by the payer</dt><dd>${i.reportTx ? tx(i.reportTx) : na}${i.settlementId !== undefined ? ` <span class="small">settlement #${esc(i.settlementId)}</span>` : ""}</dd>
+      <dt>Publisher's decision</dt><dd>${i.confirmTx ? tx(i.confirmTx) : ""} ${stateTag(i.state)}</dd>
+      ${i.note ? `<dt>Note</dt><dd class="small">${esc(i.note)}</dd>` : ""}
+    </dl>
+    <p class="small" style="margin:10px 0 0">The agent follows the transfer on the settlement chain itself and reports it once it is ${i.minConfirmations > 1 ? `${esc(i.minConfirmations)} blocks deep` : "in a block"}; the publisher's agent confirms after finding the same transfer. The gateway's status above is shown as the gateway gave it.</p></div>
+    <p class="small"><a href="#/">Back</a></p>`;
 }
 
 async function publishersView() {
@@ -300,6 +346,7 @@ async function route() {
     el.title = status.hsp.url;
     document.getElementById("foot-ledger").innerHTML = `FootnoteLedger ${addr(status.chain.ledger)} on chain ${status.chain.id}`;
     if (hash.startsWith("#/a/")) await receiptView(hash.slice(4));
+    else if (hash.startsWith("#/p/")) await resultView(hash.slice(4));
     else if (hash.startsWith("#/publishers")) await publishersView();
     else if (hash.startsWith("#/how")) howView();
     else if (hash.startsWith("#/operator")) await operatorView();

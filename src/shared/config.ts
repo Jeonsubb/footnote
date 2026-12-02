@@ -23,6 +23,14 @@ export function env(name: string, fallback?: string): string {
   throw new Error(`missing setting ${name} (set it in .env)`);
 }
 
+/** A whole number setting of at least `min`; anything else is a configuration error, not a silent default. */
+export function envInt(name: string, fallback: number, min = 0): number {
+  const raw = envOpt(name);
+  if (raw === undefined) return fallback;
+  if (!/^\d+$/.test(raw.trim()) || Number(raw) < min) throw new Error(`setting ${name} must be a whole number of at least ${min}, got "${raw}"`);
+  return Number(raw);
+}
+
 export function envOpt(name: string): string | undefined {
   const v = process.env[name] ?? fileEnv[name];
   return v === undefined || v === "" ? undefined : v;
@@ -94,6 +102,14 @@ export const settings = {
   /** Which token publishers invoice in on the real gateway. */
   hspChainId: () => Number(env("HSP_CHAIN_ID", "11155111")),
   hspCoin: () => env("HSP_COIN", "USDC"),
+  /**
+   * Blocks a transfer must be buried under before it is acted on (reported by the payer, confirmed by the
+   * publisher). The gateway itself treats a payment that is merely in a block as not final.
+   */
+  payerMinConfirmations: () => envInt("PAYER_MIN_CONFIRMATIONS", settings.hspMode() === "real" ? 2 : 1, 1),
+  publisherMinConfirmations: () => envInt("PUBLISHER_MIN_CONFIRMATIONS", settings.hspMode() === "real" ? 2 : 1, 1),
+  /** How long a publisher gets to confirm a reported payment before the operator may release it, in seconds. */
+  releaseWait: () => envInt("PAYER_RELEASE_WAIT_S", 600, 0),
   /** Largest network fee the agent accepts on top of what it owes, when the gateway charges one. */
   maxFee: () => BigInt(env("PAYER_MAX_FEE", "100000")),
 };

@@ -147,7 +147,7 @@ HSP_MODE=real npm run hsp:probe   # lists the gateway's tools, schemas and chain
 ## Tests
 
 ```sh
-npm test                 # 56 tests; 23 of them run the whole flow on a local anvil chain
+npm test                 # 66 tests; 32 of them run the whole flow on a local anvil chain
 npm run test:contracts   # 15 Foundry tests (needs: cd contracts && forge install foundry-rs/forge-std --no-git)
 ```
 
@@ -157,7 +157,7 @@ The local end-to-end tests deploy both contracts, register the publishers, answe
 
 ## How it was reviewed
 
-Changes after the first build were designed in [docs/designs/](docs/designs/) before they were coded, following Google's [Elephant-Goldfish Model](https://github.com/google/elephant-goldfish-model): the session holding the project context drafts the design, and fresh sessions with no context review the document and the code it references. The payment design went through two rounds (both "no-go" before fixes) and two code reviews after implementation; the receipts design went through one round and one code review. The six records, with what was changed because of each finding and what was left open, are in [docs/designs/reviews/](docs/designs/reviews/). Among the things the reviewers caught: anyone could register a source and get paid by the public demo; two clicks could put two signed authorizations out for one debt; an early rejection by the publisher forced a second payment; a payment id could be used up by a stranger on the ledger; forty seconds of RPC trouble could turn a real payment into a dispute whose dismissal paid the debt again; strangers could push a payer's receipts out of a publisher's store.
+Changes after the first build were designed in [docs/designs/](docs/designs/) before they were coded, following Google's [Elephant-Goldfish Model](https://github.com/google/elephant-goldfish-model): the session holding the project context drafts the design, and fresh sessions with no context review the document and the code it references. The payment design went through two rounds (both "no-go" before fixes) and two code reviews after implementation; the receipts design went through one round and one code review; the changes after the first real payment were reviewed as code. The seven records, with what was changed because of each finding and what was left open, are in [docs/designs/reviews/](docs/designs/reviews/). Among the things the reviewers caught: anyone could register a source and get paid by the public demo; two clicks could put two signed authorizations out for one debt; an early rejection by the publisher forced a second payment; a payment id could be used up by a stranger on the ledger; forty seconds of RPC trouble could turn a real payment into a dispute whose dismissal paid the debt again; strangers could push a payer's receipts out of a publisher's store.
 
 ## Layout
 
@@ -185,6 +185,8 @@ ops/               nginx and systemd files for the demo server
 - There is no dispute process beyond what the ledger records: reject, re-pay, or the publisher taking a rejection back.
 - The gateway converts the USD price to the token at its own rate, so the signed token amount can be slightly above the debt (60013 units for 0.06 USD in the first payment). The agent accepts a bounded amount above the debt and credits the ledger with the debt.
 - The operator who approves payments is trusted. In this demo that role is held by the team.
+- The ledger gives an answer id to whoever records under it first. The agent checks that the id is free before recording, but a stranger who wins the race for one answer can make that answer's records fail; the audit then names the other address. Closing this needs citations keyed by payer on the ledger.
+- About fifteen minutes after the HSP QA gateway reports a payment as `payment-safe`, it answers error 30001 when asked about it again. The payment page shows the last status it gave.
 
 ## License
 

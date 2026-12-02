@@ -23,7 +23,7 @@ before(async () => {
   varDir = mkdtempSync(join(tmpdir(), "footnote-e2e-"));
   Object.assign(process.env, {
     FOOTNOTE_VAR_DIR: varDir, RPC_URL: `http://127.0.0.1:${RPC_PORT}`, CHAIN_ID: "133", HSP_MODE: "sim", ANTHROPIC_API_KEY: "",
-    SIM_PORT: "47991", PUBLISHER_PORT: "47992", PUBLISHER_URL_OVERRIDE: "http://127.0.0.1:47992", OPERATOR_TOKEN: "", TRUSTED_SOURCE_IDS: "", SIM_AUTH_VALIDITY_S: "3000",
+    SIM_PORT: "47991", PUBLISHER_PORT: "47992", PUBLISHER_URL_OVERRIDE: "http://127.0.0.1:47992", OPERATOR_TOKEN: "", TRUSTED_SOURCE_IDS: "", SIM_AUTH_VALIDITY_S: "3000", PAYER_GATEWAY_FOLLOW_S: "0",
   });
   const { generatePrivateKey, privateKeyToAccount } = await import("viem/accounts");
   const keyNames = ["DEPLOYER_KEY", "PAYER_KEY", "PUB1_KEY", "PUB2_KEY", "PUB3_KEY"];
@@ -730,4 +730,293 @@ test("approval re-checks the ledger: a changed amount or a changed recipient is 
     await agent.discoverPublishers(true);
   }
   assert.equal((await payOff(row.publisher.sourceId)).state, "confirmed");
+});
+
+test("a transfer is acted on only once it is buried deep enough", { skip }, async () => {
+  const { settle } = await mods();
+  const row = await oweTo("jeonsubb-blog");
+  process.env.PAYER_MIN_CONFIRMATIONS = "3";
+  try {
+    const review = await settle.prepareSettlement(row.publisher.sourceId);
+    await settle.approveIntent(review.id);
+    await settle.submitIntent(review.id);
+    const start = Date.now();
+    let i = await settle.advanceIntent(review.id);
+    while (i.state === "submitted" && !/blocks deep/.test(i.note ?? "") && Date.now() - start < 15_000) {
+      await sleep(250);
+      i = await settle.advanceIntent(review.id);
+    }
+    assert.equal(i.state, "submitted", "in a block is not enough");
+    assert.match(i.note!, /waiting until it is 3 blocks deep/);
+    await rpc("evm_mine");
+    assert.equal((await settle.advanceIntent(review.id)).state, "submitted", "two deep is still not enough");
+    await rpc("evm_mine");
+    assert.equal((await settle.advanceIntent(review.id)).state, "included");
+  } finally {
+    delete process.env.PAYER_MIN_CONFIRMATIONS;
+  }
+  const { listIntents, runIntent } = (await mods()).settle;
+  assert.equal((await runIntent(listIntents()[0]!.id, 60_000, 300)).state, "confirmed");
+});
+
+test("a payment the publisher has not confirmed can be released by the operator, and is still followed", { skip }, async () => {
+  const { settle } = await mods();
+  const row = await oweTo("algo-notes");
+  process.env.PUBLISHER_MIN_CONFIRMATIONS = "500"; // the publisher keeps answering "not deep enough yet"
+  try {
+    const review = await settle.prepareSettlement(row.publisher.sourceId);
+    await settle.approveIntent(review.id);
+    await settle.submitIntent(review.id);
+    let i = await settle.runIntent(review.id, 10_000, 1_000);
+    assert.equal(i.state, "reported");
+    assert.match(i.note!, /publisher: .*blocks deep/);
+    await oweTo("algo-notes"); // more is owed meanwhile
+    await assert.rejects(() => settle.prepareSettlement(row.publisher.sourceId), /still in progress \(reported\)/);
+    await assert.rejects(() => settle.releaseIntent(review.id), /still has \d+ s to confirm/, "not before the publisher has had its time");
+    process.env.PAYER_RELEASE_WAIT_S = "0";
+    i = await settle.releaseIntent(review.id);
+    assert.equal(i.released, true);
+    assert.equal((settle.publicIntent(i) as { blocking: boolean }).blocking, false);
+    // the new debt can now be paid; the amount reported earlier is not part of it
+    const next = await settle.prepareSettlement(row.publisher.sourceId);
+    assert.equal(next.amount, 10_000n, "only what was recorded after the reported payment");
+    await assert.rejects(() => settle.releaseIntent(next.id), /only a reported payment/);
+    // the publisher comes round: both are confirmed, the released one included
+    delete process.env.PUBLISHER_MIN_CONFIRMATIONS;
+    assert.equal((await settle.runIntent(review.id, 60_000, 300)).state, "confirmed");
+    await settle.approveIntent(next.id);
+    await settle.submitIntent(next.id);
+    assert.equal((await settle.runIntent(next.id, 60_000, 300)).state, "confirmed");
+  } finally {
+    delete process.env.PUBLISHER_MIN_CONFIRMATIONS;
+    delete process.env.PAYER_RELEASE_WAIT_S;
+  }
+});
+
+test("the audit reads what was recorded from the ledger under an answer id it recomputes itself", { skip }, async () => {
+  const { agent } = await mods();
+  const a = await agent.ask("모듈러 연산에서 음수 나머지는 어떻게 다루나요?");
+  assert.ok(a.charges.some((c) => c.recordTx), "something was recorded");
+  const pubs = await agent.discoverPublishers();
+  const audits = (await agent.auditAnswer(a.id)) as any[];
+  for (const r of audits) {
+    assert.equal(r.basis, "ledger");
+    assert.equal(r.answerId, a.id, "the publisher arrives at the same answer id from the published answer");
+    assert.equal(r.payer, a.payer, "and reads from the ledger who recorded under it");
+    assert.equal(r.ok, true);
+  }
+  assert.ok(audits.some((r) => r.passages.some((p: any) => p.recorded && p.issuedAt !== null)), "a reproduced passage is recorded on-chain and signed for");
+  // the same sentences under another time are another answer: nothing is recorded for it, whatever the caller claims
+  const p = pubs.find((x) => audits.find((r) => r.slug === x.slug)!.passages.some((q: any) => q.recorded))!;
+  const post = (body: unknown) => fetch(`${p.base}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: (await r.json()) as any }));
+  const sentences = a.sentences.map((s) => ({ text: s.text, cites: s.cites }));
+  const other = await post({ answer: { question: a.question, sentences, createdAt: "2020-01-01T00:00:00.000Z" }, recorded: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], payer: a.payer });
+  assert.equal(other.status, 200);
+  assert.equal(other.body.basis, "ledger");
+  assert.notEqual(other.body.answerId, a.id);
+  assert.equal(other.body.payer, null);
+  assert.equal(other.body.ok, false, "passages reproduced without a ledger record are reported, the caller's list is ignored");
+  assert.ok(other.body.unrecorded.length > 0);
+  assert.equal((await post({ answer: { question: a.question, sentences: [{ text: "x" }], createdAt: a.createdAt } })).status, 400, "a malformed answer is refused");
+});
+
+test("the sweeper carries a submitted payment to the end without anyone asking", { skip }, async () => {
+  const { settle } = await mods();
+  const row = await oweTo("cpp-pitfalls");
+  const review = await settle.prepareSettlement(row.publisher.sourceId);
+  await settle.approveIntent(review.id);
+  await settle.submitIntent(review.id);
+  const timer = settle.startSweeper(200);
+  try {
+    const start = Date.now();
+    while (settle.getIntent(review.id).state !== "confirmed" && Date.now() - start < 30_000) await sleep(200);
+    assert.equal(settle.getIntent(review.id).state, "confirmed");
+    assert.match(settle.getIntent(review.id).gateway!.status, /^payment-/, "and the gateway's own status was collected on the way");
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+test("request limits, content that is not the registered version, and two confirmations at once", { skip }, async () => {
+  const { settle, ledger, chain, agent } = await mods();
+  const { buildPublisherApp } = await import("../src/publisher/server.ts");
+  const { PUBLISHERS } = await import("../src/shared/config.ts");
+  const { signReceipt, newReceiptNonce } = await import("../src/shared/receipt.ts");
+
+  // 1. the per-address limit on passage requests (a fresh app, so the running one is not throttled)
+  const app = buildPublisherApp();
+  const junk = () => app.request("/pub/algo-notes/passages", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+  const statuses = [];
+  for (let k = 0; k < 121; k++) statuses.push((await junk()).status);
+  assert.deepEqual([...new Set(statuses.slice(0, 120))], [400]);
+  assert.equal(statuses[120], 429);
+
+  // 2. a publisher whose content is not what the ledger has registered serves nothing, and the payer skips it
+  const slug = "jeonsubb-blog";
+  const pub = (await agent.discoverPublishers(true)).find((x) => x.slug === slug)!;
+  const src = (await ledger.getSource(pub.sourceId))!;
+  const key = chain.accountFromEnv(PUBLISHERS.find((x) => x.slug === slug)!.keyEnv);
+  const same = { sourceId: pub.sourceId, payTo: src.payTo, price: src.pricePerCitation, count: src.passageCount, active: true, uri: src.uri };
+  await ledger.updateSource(key, { ...same, root: `0x${"12".repeat(32)}` });
+  process.env.PUBLISHER_ROOT_CACHE_S = "0";
+  try {
+    const payer = chain.accountFromEnv("PAYER_KEY");
+    const f = { chainId: 133, ledger: process.env.LEDGER_ADDRESS as `0x${string}`, sourceId: pub.sourceId, contentRoot: src.contentRoot, payer: payer.address, indexes: [0], issuedAt: Math.floor(Date.now() / 1000), nonce: newReceiptNonce() };
+    const res = await fetch(`${pub.base}/passages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ payer: f.payer, indexes: f.indexes, issuedAt: f.issuedAt, nonce: f.nonce, signature: await signReceipt(payer, f) }) });
+    assert.equal(res.status, 409);
+    assert.match(((await res.json()) as { error: string }).error, /not the version registered/);
+    await agent.discoverPublishers(true);
+    const a = await agent.ask("신호등 주기 문제에서 왜 최소공배수까지만 확인하면 되나요? (두 번째)");
+    assert.ok(!(a.access ?? []).some((e) => e.slug === slug && e.status === "served" && !e.reused), "nothing new is signed for content that is not the registered version");
+  } finally {
+    await ledger.updateSource(key, { ...same, root: src.contentRoot });
+    delete process.env.PUBLISHER_ROOT_CACHE_S;
+    await agent.discoverPublishers(true);
+  }
+
+  // 3. two confirmation requests for one settlement give one decision
+  const row = await oweTo("cpp-pitfalls");
+  process.env.PUBLISHER_MIN_CONFIRMATIONS = "500";
+  let review, reported;
+  try {
+    review = await settle.prepareSettlement(row.publisher.sourceId);
+    await settle.approveIntent(review.id);
+    await settle.submitIntent(review.id);
+    reported = await settle.runIntent(review.id, 10_000, 1_000);
+  } finally {
+    delete process.env.PUBLISHER_MIN_CONFIRMATIONS;
+  }
+  assert.equal(reported.state, "reported");
+  const confirm = () => fetch(`${row.publisher.base}/confirm`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ settlementId: reported.settlementId }) }).then(async (r) => ({ status: r.status, body: (await r.json()) as { outcome: string; tx?: string } }));
+  const [one, two] = await Promise.all([confirm(), confirm()]);
+  assert.deepEqual([one.status, two.status], [200, 200]);
+  assert.deepEqual([one.body.outcome, two.body.outcome], ["confirmed", "confirmed"]);
+  assert.equal([one.body.tx, two.body.tx].filter(Boolean).length, 1, "one transaction was sent, the other request was told the outcome");
+  assert.equal((await ledger.getSettlement(reported.settlementId!)).status, 2);
+  assert.equal((await settle.advanceIntent(review.id)).state, "confirmed");
+});
+
+test("a gateway that stops answering for a payment is asked three more times and then left alone", { skip }, async () => {
+  const { settle } = await mods();
+  const row = await oweTo("jeonsubb-blog");
+  const done = await payOff(row.publisher.sourceId);
+  const before = (await settle.followGateway(done.id)).gateway!;
+  assert.match(before.status, /^payment-(included|safe)$/);
+  // the live QA gateway answers "payment invalid" (30001) for a payment some time after it called it safe
+  await restartWith(done.id, { flowId: "00000000-0000-0000-0000-000000000000" });
+  for (let k = 0; k < 5; k++) await settle.followGateway(done.id);
+  const after = settle.getIntent(done.id);
+  assert.equal(after.gateway!.status, before.status, "the last status the gateway gave is kept");
+  assert.equal(after.gateway!.refusals, 3, "asked three more times, then no more");
+  assert.equal(typeof after.gateway!.refusedCode, "number");
+  assert.equal(after.state, "confirmed", "the payment itself is not affected");
+});
+
+test("a released payment that the publisher then rejects blocks again before anything new is prepared", { skip }, async () => {
+  const { settle, ledger, chain } = await mods();
+  const { PUBLISHERS } = await import("../src/shared/config.ts");
+  const row = await oweTo("algo-notes");
+  const start = await balanceOf(row.publisher.onChain.payTo);
+  process.env.PUBLISHER_MIN_CONFIRMATIONS = "500";
+  process.env.PAYER_RELEASE_WAIT_S = "0";
+  let first: Awaited<ReturnType<typeof settle.runIntent>>;
+  try {
+    const review = await settle.prepareSettlement(row.publisher.sourceId);
+    await settle.approveIntent(review.id);
+    await settle.submitIntent(review.id);
+    first = await settle.runIntent(review.id, 10_000, 1_000);
+    assert.equal(first.state, "reported");
+    await settle.releaseIntent(first.id);
+    await oweTo("algo-notes"); // something new is owed
+    // the publisher rejects the released payment directly on the ledger; the agent has not looked since
+    const publisherKey = chain.accountFromEnv(PUBLISHERS.find((p) => p.slug === "algo-notes")!.keyEnv);
+    await ledger.rejectPayment(publisherKey, first.settlementId!, "test: wrong rejection");
+    assert.equal(settle.getIntent(first.id).state, "reported", "locally it still looks released and waiting");
+    // without the ledger check the next payment would include the rejected amount again, although that money moved
+    await assert.rejects(() => settle.prepareSettlement(row.publisher.sourceId), /rejected an earlier payment/);
+    assert.equal(settle.getIntent(first.id).state, "disputed");
+    await assert.rejects(() => settle.prepareSettlement(row.publisher.sourceId), /still in progress \(disputed\)/);
+    await assert.rejects(() => settle.releaseIntent(first.id), /only a reported payment/);
+    assert.equal((await balanceOf(row.publisher.onChain.payTo)) - start, row.outstanding, "paid once so far");
+    // the publisher takes the rejection back and confirms; the dispute is dismissed; the new debt alone is paid
+    await ledger.reinstatePayment(publisherKey, first.settlementId!);
+    delete process.env.PUBLISHER_MIN_CONFIRMATIONS;
+    const res = await fetch(`${row.publisher.base}/confirm`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ settlementId: first.settlementId }) });
+    assert.equal(((await res.json()) as { outcome: string }).outcome, "confirmed");
+    await settle.dismissIntent(first.id);
+    const next = await settle.prepareSettlement(row.publisher.sourceId);
+    assert.equal(next.amount, 10_000n, "only the new debt");
+    await settle.approveIntent(next.id);
+    await settle.submitIntent(next.id);
+    assert.equal((await settle.runIntent(next.id, 60_000, 300)).state, "confirmed");
+    assert.equal((await balanceOf(row.publisher.onChain.payTo)) - start, row.outstanding + 10_000n);
+  } finally {
+    delete process.env.PUBLISHER_MIN_CONFIRMATIONS;
+    delete process.env.PAYER_RELEASE_WAIT_S;
+  }
+});
+
+test("the audit finds a reproduced passage that was not recorded next to one that was", { skip }, async () => {
+  const { agent, ledger, chain } = await mods();
+  const { loadCorpus, proofOf } = await import("../src/shared/corpus.ts");
+  const { answerIdOf } = await import("../src/shared/answer-id.ts");
+  const corpus = loadCorpus("cpp-pitfalls");
+  const long = corpus.passages.filter((p) => p.text.length >= 25);
+  const [cited, used] = [long[0]!, long[1]!];
+  // an answer that reproduces two passages word for word, of which the payer records only the first
+  const question = "audit test";
+  const sentences = [{ text: `${cited.text}.`, cites: [{ pid: "P1", quote: cited.text.slice(0, 10) }] }, { text: `${used.text}.`, cites: [] }];
+  const createdAt = new Date().toISOString();
+  const id = answerIdOf(question, sentences, createdAt);
+  const onChain = (await ledger.getSource(corpus.sourceId))!;
+  const payer = chain.accountFromEnv("PAYER_KEY");
+  await ledger.recordCitations(payer, id, corpus.sourceId, [{ index: cited.index, textHash: cited.textHash, proof: proofOf(corpus, cited.index) }], onChain.pricePerCitation, onChain.version);
+  const pub = (await agent.discoverPublishers()).find((p) => p.sourceId === corpus.sourceId)!;
+  const res = await fetch(`${pub.base}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ answer: { question, sentences, createdAt } }) });
+  const body = (await res.json()) as any;
+  assert.equal(body.basis, "ledger");
+  assert.equal(body.answerId, id);
+  assert.equal(body.payer, payer.address);
+  assert.deepEqual([...body.reproduced].sort((x: number, y: number) => x - y), [cited.index, used.index].sort((x, y) => x - y));
+  assert.deepEqual(body.passages.map((p: any) => [p.index, p.recorded]).sort(), [[cited.index, true], [used.index, false]].sort());
+  assert.equal(body.ok, false);
+  assert.deepEqual(body.unrecorded.map((u: any) => u.index), [used.index]);
+  assert.equal(body.recorded, 1);
+  // a text longer than the audit compares is refused
+  const tooLong = await fetch(`${pub.base}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ answer: { question, sentences: Array.from({ length: 10 }, () => ({ text: "가".repeat(3000), cites: [] })), createdAt } }) });
+  assert.equal(tooLong.status, 400);
+});
+
+test("against the real gateway a quote that does not name recipient, payer and order is refused", { skip }, async () => {
+  const { agent, settle, ledger } = await mods();
+  const { operatorCode } = await import("../src/shared/operator.ts");
+  const row = await oweTo("jeonsubb-blog");
+  const real = { HSP_MODE: "real", HSP_CHAIN_ID: "133", HSP_COIN: "tUSDC", HSP_OPERATOR_CONFIRMED: operatorCode("Footnote", agent.payerAddress(), await ledger.trustedPayees()) };
+  Object.assign(process.env, real);
+  try {
+    process.env.SIM_HIDE_ECHOES = "1";
+    await assert.rejects(() => settle.prepareSettlement(row.publisher.sourceId), /does not name recipient, payer and order/);
+    delete process.env.SIM_HIDE_ECHOES;
+    const review = await settle.prepareSettlement(row.publisher.sourceId);
+    assert.equal(review.hspMode, "real");
+    assert.ok(review.checks.every((c) => c.ok === true), "with a complete reply nothing is skipped");
+    await restartWith(review.id, { state: "expired" }); // not paid here: the rest of the file runs against the simulator's rules
+  } finally {
+    for (const k of [...Object.keys(real), "SIM_HIDE_ECHOES"]) delete process.env[k];
+    process.env.HSP_MODE = "sim";
+  }
+  assert.equal((await payOff(row.publisher.sourceId)).state, "confirmed");
+});
+
+test("settings that must be whole numbers are refused when they are not", async () => {
+  const { envInt } = await import("../src/shared/config.ts");
+  process.env.FN_TEST_INT = "2.5";
+  assert.throws(() => envInt("FN_TEST_INT", 1, 1), /whole number/);
+  process.env.FN_TEST_INT = "abc";
+  assert.throws(() => envInt("FN_TEST_INT", 1, 1), /whole number/);
+  process.env.FN_TEST_INT = "0";
+  assert.throws(() => envInt("FN_TEST_INT", 1, 1), /at least 1/);
+  assert.equal(envInt("FN_TEST_INT", 1, 0), 0);
+  delete process.env.FN_TEST_INT;
+  assert.equal(envInt("FN_TEST_INT", 7, 1), 7);
 });

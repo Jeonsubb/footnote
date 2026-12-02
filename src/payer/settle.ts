@@ -59,8 +59,12 @@ export interface PaymentIntent {
   attempts?: number; // no longer counted; kept so older files still load
   mismatchSince?: string; // first time the authorization was seen used in a transaction that does not pay the recipient
   usedSince?: string; // first time the authorization was seen used without its event being found
+  reportedAt?: string; // when the payment was reported on the ledger
+  publisherAskedAt?: string; // when the publisher was last asked to confirm
+  released?: boolean; // the operator let new payments to this source go ahead while the publisher has not decided
   /** What the gateway itself last reported for this payment, for the result report. Informational: money decisions come from the chain. */
-  gateway?: { status: string; attributionVerified?: boolean; txHash?: Hex; network?: string; reason?: string; checkedAt: string };
+  merchantName?: string; // the team name the order was created under
+  gateway?: { status: string; attributionVerified?: boolean; txHash?: Hex; network?: string; payTo?: Hex; payer?: Hex; reason?: string; checkedAt: string; refusedCode?: number; refusedAt?: string; refusals?: number; askedAt?: string };
   /** Why a dispute was raised: chain (the transfer could not be matched), ledger or publisher. Chain disputes are re-checked. */
   disputeKind?: "chain" | "ledger" | "publisher";
   hspMode: "sim" | "real";
@@ -70,6 +74,8 @@ export interface PaymentIntent {
 
 /** States in which a signature exists (or may exist) that could still move money: no new intent for that source. */
 const BLOCKING: IntentState[] = ["signing", "signed", "submitting", "submitted", "stale", "included", "reported", "disputed"];
+/** A reported payment the operator released stops blocking new payments; it is still watched until the publisher decides. */
+const isBlocking = (i: PaymentIntent): boolean => BLOCKING.includes(i.state) && !(i.state === "reported" && i.released === true);
 const TERMINAL: IntentState[] = ["expired", "confirmed", "dismissed", "failed"];
 const ZERO_TX = `0x${"0".repeat(64)}` as Hex;
 /** The payment id is shown once nobody can use it to interfere with the quote. */
@@ -165,7 +171,11 @@ export function publicIntent(i: PaymentIntent) {
     authorizationValidBefore: new Date(i.authorization.validBefore * 1000).toISOString(),
     checks: i.checks,
     state: i.state,
-    blocking: BLOCKING.includes(i.state),
+    blocking: isBlocking(i),
+    released: i.released,
+    reportedAt: i.reportedAt,
+    merchantName: i.merchantName ?? settings.merchantName(),
+    minConfirmations: i.hspMode === "real" ? settings.payerMinConfirmations() : undefined,
     txHash: i.txHash,
     settlementId: i.settlementId,
     reportTx: i.reportTx,
@@ -199,6 +209,28 @@ async function assertOperatorConfirmed(): Promise<void> {
   if (settings.operatorConfirmed() !== (await currentOperatorCode())) throw new HttpError(403, "the operator has not confirmed the merchant name, payer and recipients currently on the ledger (see the operator page)");
 }
 
+/**
+ * A released payment stops blocking only while the ledger still shows it as reported. Before a new
+ * payment to the same source is prepared or signed, every released one is read from the ledger:
+ * rejected means its amount is owed again although the money moved, so it becomes a dispute and
+ * blocks; confirmed is recorded; an unreadable ledger blocks too.
+ */
+async function settleReleased(sourceId: Hex, except?: string): Promise<void> {
+  for (const r of intents.get().list.filter((x) => x.id !== except && x.sourceId.toLowerCase() === sourceId.toLowerCase() && x.state === "reported" && x.released === true)) {
+    let st;
+    try {
+      st = await getSettlement(r.settlementId!);
+    } catch (e) {
+      throw new HttpError(503, brief(e, "an earlier payment to this publisher could not be checked on the ledger"), { intentId: r.id });
+    }
+    if (st.status === 3) {
+      move(r.id, ["reported"], "disputed", { disputeKind: "publisher", note: "the publisher rejected the report although the transfer is on-chain" });
+      throw new HttpError(409, "the publisher rejected an earlier payment to it; that dispute has to be sorted out first", { intentId: r.id });
+    }
+    if (st.status === 2) move(r.id, ["reported"], "confirmed", { note: undefined });
+  }
+}
+
 /** Invoice requests carry a strictly increasing millisecond timestamp; a publisher accepts each one once. */
 let lastIssuedAt = 0;
 function nextIssuedAt(): number {
@@ -220,12 +252,13 @@ export function prepareSettlement(sourceId: Hex): Promise<PaymentIntent> {
     const pub = publishers.find((p) => p.sourceId.toLowerCase() === sourceId.toLowerCase());
     if (!pub) throw new HttpError(404, "this source is not trusted, not registered, or its agent is unreachable");
     const payer = payerAddress();
+    await settleReleased(pub.sourceId); // before the tab is read: a rejection changes what is owed
     const tab = await tabOf(payer, pub.sourceId);
     const amount = tab.due - tab.reported;
     if (amount < settings.minSettlement()) throw new HttpError(409, "nothing to settle for this publisher");
 
     const mine = intents.get().list.filter((i) => i.sourceId.toLowerCase() === pub.sourceId.toLowerCase());
-    const blocking = mine.find((i) => BLOCKING.includes(i.state));
+    const blocking = mine.find(isBlocking);
     if (blocking) throw new HttpError(409, `a payment to this publisher is still in progress (${blocking.state})`, { intentId: blocking.id });
     for (const r of mine.filter((i) => i.state === "review")) {
       // an unsigned quote is reused only while it is fresh, for the same amount, and its order is still unpaid
@@ -255,6 +288,8 @@ export function prepareSettlement(sourceId: Hex): Promise<PaymentIntent> {
     const checks: Check[] = [];
     if (order.paymentRequestId !== undefined && order.paymentRequestId !== inv.paymentRequestId) throw new HttpError(502, "the order at the gateway is not the one the publisher named");
     if (order.merchantName !== undefined && order.merchantName !== settings.merchantName()) throw new HttpError(502, "the order carries a different merchant name; the payment would not be attributed");
+    // the live gateway returns both; against it, a reply without them is not accepted
+    if (settings.hspMode() === "real" && (order.paymentRequestId === undefined || order.merchantName === undefined)) throw new HttpError(502, "the gateway's order carries no order id or merchant name to compare");
     // a comparison that could not be made is shown as such, not left out
     checks.push(order.paymentRequestId !== undefined ? { label: "Order at the gateway is the one the publisher named", ok: true } : { label: "Order at the gateway is the one the publisher named", ok: "skipped", detail: "the gateway's reply carries no order id to compare" });
     checks.push(order.merchantName !== undefined ? { label: "Order carries our merchant name", ok: true, detail: order.merchantName } : { label: "Order carries our merchant name", ok: "skipped", detail: "the gateway's reply carries no merchant name to compare" });
@@ -278,6 +313,7 @@ export function prepareSettlement(sourceId: Hex): Promise<PaymentIntent> {
     if (prepared.payTo && getAddress(prepared.payTo) !== getAddress(pub.onChain.payTo)) throw new HttpError(502, "the quote names a recipient other than the publisher's payTo on the ledger");
     if (prepared.payer && getAddress(prepared.payer) !== getAddress(payer)) throw new HttpError(502, "the quote names a payer other than this agent's wallet");
     if (prepared.paymentRequestId !== undefined && prepared.paymentRequestId !== inv.paymentRequestId) throw new HttpError(502, "the quote is for an order other than the one the publisher named");
+    if (settings.hspMode() === "real" && (!prepared.payTo || !prepared.payer || prepared.paymentRequestId === undefined)) throw new HttpError(502, "the gateway's quote does not name recipient, payer and order");
     if (prepared.paymentRequestId !== undefined) checks.push({ label: "Quote is for the order the publisher named", ok: true });
     let auth;
     try {
@@ -327,6 +363,7 @@ export function prepareSettlement(sourceId: Hex): Promise<PaymentIntent> {
       eip712: prepared.eip712,
       handoff: prepared.handoff,
       state: "review",
+      merchantName: settings.merchantName(),
       hspMode: settings.hspMode(),
       createdAt: now,
       updatedAt: now,
@@ -345,8 +382,14 @@ export function approveIntent(id: string): Promise<PaymentIntent> {
       move(id, ["review"], "expired", { note: "quote ran out before approval" });
       throw new HttpError(409, "the quote ran out; prepare the payment again", { intentId: id });
     }
+    try {
+      await settleReleased(i.sourceId, id);
+    } catch (e) {
+      move(id, ["review"], "expired", { note: "an earlier payment to this publisher has to be sorted out first" });
+      throw e;
+    }
     const siblings = intents.get().list.filter((x) => x.id !== id && x.sourceId === i.sourceId);
-    if (siblings.some((x) => BLOCKING.includes(x.state))) throw new HttpError(409, "another payment to this publisher is in progress");
+    if (siblings.some(isBlocking)) throw new HttpError(409, "another payment to this publisher is in progress");
     for (const r of siblings.filter((x) => x.state === "review")) move(r.id, ["review"], "expired", { note: "superseded by another approval" });
     assertPolicy(i.tokenTotalRaw, id);
     await assertOperatorConfirmed();
@@ -416,21 +459,35 @@ const GATEWAY_FINAL = ["payment-finalized", "payment-failed"];
 
 /** Asks the gateway about this payment and keeps what it said on the intent; undefined when it cannot be asked. */
 async function askGateway(i: PaymentIntent) {
-  const pay = await hsp.queryPayment({ flowId: i.flowId, merchantName: settings.merchantName() }).catch(() => undefined);
-  if (pay) patch(i.id, { gateway: { status: shownStatus(pay.status), attributionVerified: pay.attributionVerified, txHash: pay.txHash, network: pay.network?.slice(0, 40), reason: pay.phase === "failed" ? "see the server log" : undefined, checkedAt: new Date().toISOString() } });
+  let refusal: number | undefined;
+  const pay = await hsp.queryPayment({ flowId: i.flowId, merchantName: settings.merchantName() }).catch((e) => {
+    if (e instanceof McpError) refusal = e.code;
+    return undefined;
+  });
+  const now = new Date().toISOString();
+  if (pay) patch(i.id, { gateway: { status: shownStatus(pay.status), attributionVerified: pay.attributionVerified, txHash: pay.txHash, network: pay.network?.slice(0, 40), payTo: pay.payTo, payer: pay.payer, reason: pay.phase === "failed" ? "see the server log" : undefined, checkedAt: now } });
+  // the gateway answered, but with an error code instead of a status: remembered next to the last status it gave
+  else if (refusal !== undefined && i.gateway) patch(i.id, { gateway: { ...i.gateway, refusedCode: refusal, refusedAt: i.gateway.refusedAt ?? now, refusals: (i.gateway.refusals ?? 0) + 1, askedAt: now } });
   if (pay?.phase === "failed" && pay.statusReason) console.error(`[settle] gateway reports ${shownStatus(pay.status)} for intent ${i.id}: ${redact(pay.statusReason).slice(0, 300)}`);
   return pay;
 }
 
 /**
  * After the money has moved the gateway keeps counting confirmations (included, safe, finalized).
- * Its last word is kept for the result report; it does not change the intent's state.
+ * Its last word is kept for the result report; it does not change the intent's state. The gateway
+ * is asked at most every 30 seconds per payment, for at most an hour, and no more once it has given
+ * a final status or has refused the question three times (the QA gateway answers "payment invalid"
+ * for a payment some time after it reported it safe).
  */
 export async function followGateway(id: string): Promise<PaymentIntent> {
   const i = getIntent(id);
   const moved: IntentState[] = ["included", "reported", "confirmed"];
-  if (!moved.includes(i.state) || (i.gateway && GATEWAY_FINAL.includes(i.gateway.status))) return i;
-  if (Date.now() - Date.parse(i.createdAt) > 6 * 3600_000) return i; // not followed forever
+  const g = i.gateway;
+  if (!moved.includes(i.state) || (g && GATEWAY_FINAL.includes(g.status))) return i;
+  if (Date.now() - Date.parse(i.createdAt) > 3600_000) return i;
+  if (g && (g.refusals ?? 0) >= 3) return i;
+  const last = Date.parse(g?.askedAt ?? g?.checkedAt ?? "1970-01-01T00:00:00Z");
+  if (Date.now() - Math.max(last, Date.parse(g?.checkedAt ?? "1970-01-01T00:00:00Z")) < Number(envOpt("PAYER_GATEWAY_FOLLOW_S") ?? "30") * 1000) return i;
   await askGateway(i);
   return getIntent(id);
 }
@@ -447,7 +504,7 @@ async function transferOnChain(i: PaymentIntent): Promise<{ tx?: Hex; paid: bool
   if (!reader) return { paid: undefined };
   const tx = await findAuthorizationTx(reader, i.token.address, i.payer, i.authorization.nonce, i.fromBlock);
   if (!tx) return { paid: undefined };
-  return { tx, paid: await transferIn(reader, tx, i.token.address, i.payer, i.payTo, i.tokenTotalRaw) };
+  return { tx, paid: await transferIn(reader, tx, i.token.address, i.payer, i.payTo, i.tokenTotalRaw, settings.payerMinConfirmations()) };
 }
 
 /** Moves an intent one step forward from whatever state it is in. Safe to call any number of times. */
@@ -476,7 +533,11 @@ export function advanceIntent(id: string): Promise<PaymentIntent> {
             patch(id, { note: brief(e, "could not search the settlement chain") });
           }
           if (found.tx && found.paid === true) return move(id, [i.state], "included", { txHash: found.tx, note: undefined });
-          if (found.tx && found.paid === undefined) return getIntent(id); // mined, receipt not readable yet: wait
+          if (found.tx && found.paid === undefined) {
+            const depth = settings.payerMinConfirmations();
+            patch(id, { note: depth > 1 ? `the transfer is in a block; waiting until it is ${depth} blocks deep (or until the chain can be read again)` : "the transfer is in a block; waiting for its receipt" });
+            return getIntent(id); // mined, not readable or not deep enough yet: wait
+          }
           if (found.tx && found.paid === false) {
             // mined and it does not pay the recipient. Only if that stays so for a while is a person asked to look.
             const since = i.mismatchSince ?? new Date().toISOString();
@@ -508,7 +569,7 @@ export function advanceIntent(id: string): Promise<PaymentIntent> {
         }
         const pay = await queryGateway();
         if (pay?.phase === "included") {
-          if (reader && pay.txHash && (await transferIn(reader, pay.txHash, i.token.address, i.payer, i.payTo, i.tokenTotalRaw)) === true) return move(id, [i.state], "included", { txHash: pay.txHash, note: undefined });
+          if (reader && pay.txHash && (await transferIn(reader, pay.txHash, i.token.address, i.payer, i.payTo, i.tokenTotalRaw, settings.payerMinConfirmations())) === true) return move(id, [i.state], "included", { txHash: pay.txHash, note: undefined });
           if (!reader && i.hspMode !== "real" && pay.attributionVerified === true) return move(id, [i.state], "included", { txHash: pay.txHash ?? ZERO_TX, note: "settlement chain cannot be read here; relying on the gateway's status" });
           return i; // the gateway says included; wait until the transfer is visible on-chain
         }
@@ -537,11 +598,19 @@ export function advanceIntent(id: string): Promise<PaymentIntent> {
             const s = await findSettlement(i.payer, i.sourceId, i.paymentRequestId);
             return s && s.amount === i.amount && s.settleTx.toLowerCase() === (i.txHash ?? ZERO_TX).toLowerCase() ? { settlementId: s.id } : undefined;
           }
-          const r = await reportPayment(payerAccount(), { sourceId: i.sourceId, amount: i.amount, paymentRequestId: i.paymentRequestId, settleTx: i.txHash ?? ZERO_TX, settleChainId: i.token.chainId });
+          let r;
+          try {
+            r = await reportPayment(payerAccount(), { sourceId: i.sourceId, amount: i.amount, paymentRequestId: i.paymentRequestId, settleTx: i.txHash ?? ZERO_TX, settleChainId: i.token.chainId });
+          } catch (e) {
+            // a revert carries the ledger's own reason (for example ExceedsDue); it is not secret and tells the operator what is wrong
+            brief(e, "report to the ledger failed");
+            const reason = /Error: ([A-Za-z]+\([^)\n]{0,40}\))/.exec((e as Error).message)?.[1];
+            throw new HttpError(502, reason ? `the ledger refused the report: ${reason}` : "the report could not be sent to the ledger");
+          }
           return { settlementId: r.settlementId, reportTx: r.hash };
         });
         if (!outcome) return move(id, ["included"], "disputed", { disputeKind: "ledger", note: "this payment id is already reported on the ledger for a different transfer or amount" });
-        return move(id, ["included"], "reported", outcome);
+        return move(id, ["included"], "reported", { ...outcome, reportedAt: new Date().toISOString() });
       }
       case "reported": {
         const st = await getSettlement(i.settlementId!);
@@ -552,6 +621,7 @@ export function advanceIntent(id: string): Promise<PaymentIntent> {
           patch(id, { note: "the publisher's agent cannot be reached to confirm; it will be asked again" });
           return getIntent(id);
         }
+        patch(id, { publisherAskedAt: new Date().toISOString() });
         const d = await fetchJson<{ outcome: string; tx?: Hex; reason?: string }>(`${pub.base}/confirm`, { method: "POST", body: JSON.stringify({ settlementId: i.settlementId }) }).catch((e) => ({ outcome: "pending", reason: brief(e, "publisher did not answer"), tx: undefined }));
         if (d.outcome === "confirmed") return move(id, ["reported"], "confirmed", { confirmTx: d.tx, note: undefined });
         if (d.outcome === "rejected") return move(id, ["reported"], "disputed", { confirmTx: d.tx, disputeKind: "publisher", note: `publisher rejected: ${d.reason ?? ""}` });
@@ -596,7 +666,11 @@ export function startSweeper(everyMs = 20_000): NodeJS.Timeout {
     if (running) return;
     running = true;
     try {
-      for (const i of intents.get().list.filter((x) => onTheWay.includes(x.state) || (x.state === "disputed" && x.disputeKind === "chain"))) await advanceQuietly(i.id);
+      for (const i of intents.get().list.filter((x) => onTheWay.includes(x.state) || (x.state === "disputed" && x.disputeKind === "chain"))) {
+        // a released payment is waiting for a publisher that does not answer: ask every five minutes, not every sweep
+        if (i.state === "reported" && i.released && Date.now() - Date.parse(i.publisherAskedAt ?? "1970-01-01T00:00:00Z") < 5 * 60_000) continue;
+        await advanceQuietly(i.id);
+      }
       for (const i of intents.get().list.slice(0, 50)) await followGateway(i.id).catch(() => undefined);
     } finally {
       running = false;
@@ -634,10 +708,40 @@ export function dismissIntent(id: string): Promise<PaymentIntent> {
   });
 }
 
+/**
+ * An operator lets new payments to a publisher go ahead although an earlier one is still waiting for the
+ * publisher's confirmation. Safe because the reported amount is already taken off what is owed on the
+ * ledger; the released payment keeps being watched, and blocks again if the publisher rejects it.
+ * Only after the publisher has had `PAYER_RELEASE_WAIT_S` (600) to answer.
+ */
+export function releaseIntent(id: string): Promise<PaymentIntent> {
+  return withLock(`intent:${id}`, async () => {
+    const i = getIntent(id);
+    if (i.state !== "reported") throw new HttpError(409, `payment intent is ${i.state}; only a reported payment that waits for the publisher can be released`, { intentId: id });
+    // the ledger says whether the publisher has decided meanwhile, and when the report was made
+    let st;
+    try {
+      st = await getSettlement(i.settlementId!);
+    } catch (e) {
+      throw new HttpError(503, brief(e, "the payment could not be checked on the ledger"), { intentId: id });
+    }
+    if (st.status === 2) return move(id, ["reported"], "confirmed", { note: undefined });
+    if (st.status === 3) {
+      move(id, ["reported"], "disputed", { disputeKind: "publisher", note: "the publisher rejected the report although the transfer is on-chain" });
+      throw new HttpError(409, "the publisher has rejected this payment; it is a dispute now and cannot be released", { intentId: id });
+    }
+    const waited = Date.now() - Number(st.reportedAt) * 1000;
+    const need = settings.releaseWait() * 1000;
+    if (need > 0 && waited < need) throw new HttpError(409, `the publisher still has ${Math.ceil((need - waited) / 1000)} s to confirm before this can be released`, { intentId: id });
+    patch(id, { released: true, note: "released by the operator: new payments may go ahead; this one is still waiting for the publisher" });
+    return getIntent(id);
+  });
+}
+
 /** Rows for the settlements table: intents that reached the gateway, then rows from before intents existed. */
 export function settlementsView() {
   const shown: IntentState[] = ["submitted", "stale", "included", "reported", "confirmed", "disputed", "dismissed", "failed"];
-  const rows = intents.get().list.filter((i) => shown.includes(i.state)).map((i) => ({ publisher: i.publisher, amount: i.amount, paymentRequestId: SHOW_PAYMENT_ID.includes(i.state) ? i.paymentRequestId : undefined, settleTx: i.txHash, settleChainId: i.token.chainId, reportTx: i.reportTx, confirmTx: i.confirmTx, status: i.state, hspMode: i.hspMode, createdAt: i.createdAt, note: i.note, gateway: i.gateway, payer: i.payer, payTo: i.payTo, tokenTotalRaw: i.tokenTotalRaw, network: i.token.network, merchantName: settings.merchantName() }));
+  const rows = intents.get().list.filter((i) => shown.includes(i.state)).map((i) => ({ id: i.id, publisher: i.publisher, amount: i.amount, paymentRequestId: SHOW_PAYMENT_ID.includes(i.state) ? i.paymentRequestId : undefined, settleTx: i.txHash, settleChainId: i.token.chainId, reportTx: i.reportTx, confirmTx: i.confirmTx, status: i.state, hspMode: i.hspMode, createdAt: i.createdAt, note: i.note, gateway: i.gateway, payer: i.payer, payTo: i.payTo, tokenTotalRaw: i.tokenTotalRaw, network: i.token.network, merchantName: settings.merchantName() }));
   const legacyFile = resolve(paths.var, "settlements.json");
   const legacy = existsSync(legacyFile) ? ((JSON.parse(readFileSync(legacyFile, "utf8"), reviver) as { list?: Record<string, unknown>[] }).list ?? []) : [];
   return [...rows, ...legacy];

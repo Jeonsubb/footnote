@@ -7,9 +7,10 @@
 import { keccak256, stringToBytes, type Hex } from "viem";
 import { accountFromEnv } from "../chain/client.ts";
 import { withLedgerLock } from "../chain/lock.ts";
-import { getSource, recordCitations, tabOf, type SourceOnChain, type Tab } from "../chain/ledger.ts";
+import { answerPayerOf, getSource, recordCitations, tabOf, type SourceOnChain, type Tab } from "../chain/ledger.ts";
 import { HspClient } from "../hsp/client.ts";
 import { envOpt, settings } from "../shared/config.ts";
+import { answerIdOf } from "../shared/answer-id.ts";
 import { JsonStore } from "../shared/store.ts";
 import { keepVerified, newReceiptNonce, normalizeIndexes, receiptDigest, signReceipt, type ReceiptFields, type ServedPassage } from "../shared/receipt.ts";
 import { canonical, relevance } from "../shared/text.ts";
@@ -164,8 +165,16 @@ export async function ask(question: string): Promise<AnswerRecord> {
   const draft = await draftAnswer(q, candidates);
   const roots = new Map(publishers.map((p) => [p.sourceId, p.onChain.contentRoot] as const));
   const citations = await checkCitations(draft, candidates, roots);
-  const createdAt = new Date().toISOString();
-  const id = keccak256(stringToBytes(JSON.stringify({ q, sentences: draft.sentences, createdAt })));
+  // The ledger gives an answer id to whoever records under it first. If someone else already holds this id
+  // (it can be computed by anyone who sees the answer), the time is advanced until the id is free or ours.
+  let createdAt = new Date().toISOString();
+  let id = answerIdOf(q, draft.sentences, createdAt);
+  for (let k = 0; k < 3; k++) {
+    const holder = await answerPayerOf(id).catch(() => undefined);
+    if (!holder || holder.toLowerCase() === payerAddress().toLowerCase()) break;
+    createdAt = new Date(Date.parse(createdAt) + 1).toISOString();
+    id = answerIdOf(q, draft.sentences, createdAt);
+  }
 
   const charges: SourceCharge[] = [];
   for (const [sourceId, cites] of billableBySource(citations)) {
@@ -204,14 +213,27 @@ export async function ledgerRows(): Promise<LedgerRow[]> {
 export async function auditAnswer(id: string) {
   const a = getAnswer(id);
   if (!a) throw new Error("no such answer");
-  const text = a.sentences.map((s) => s.text).join(" ");
   const out = [];
   for (const p of await discoverPublishers()) {
     const recorded = a.charges.filter((c) => c.sourceId === p.sourceId && c.recordTx).flatMap((c) => c.indexes);
-    // recorded passages are named by the hash of their text, so the audit still matches after the content changes
+    // the publisher gets the answer as published; it recomputes the answer id and reads what was recorded from the ledger
+    // (answers recorded before the id had one written form are audited the old way, with the list this agent kept)
+    const sentences = a.sentences.map((s) => ({ text: s.text, cites: s.cites }));
     const hashOf = new Map(a.citations.filter((c) => c.sourceId === p.sourceId).map((c) => [c.index, keccak256(stringToBytes(c.passage))] as const));
-    const r = await fetchJson<{ ok: boolean; reproduced: number[]; unrecorded: { index: number; preview: string }[]; passages: { index: number; recorded: boolean; issuedAt: number | null; receiptDigest: string | null }[]; signedFor?: number }>(`${p.base}/audit`, { method: "POST", body: JSON.stringify({ answerText: text, recorded: recorded.map((index) => ({ index, textHash: hashOf.get(index) })), payer: a.payer }) }).catch((e) => ({ ok: false, reproduced: [], unrecorded: [], passages: [], error: (e as Error).message }));
-    out.push({ ...r, publisher: p.name, slug: p.slug, recorded });
+    const body = answerIdOf(a.question, sentences, a.createdAt) === a.id ? { answer: { question: a.question, sentences, createdAt: a.createdAt } } : { answerText: sentences.map((x) => x.text).join(" "), recorded: recorded.map((index) => ({ index, textHash: hashOf.get(index) })), payer: a.payer };
+    const r = await fetchJson<{ ok: boolean; basis?: string; answerId?: Hex; payer?: Hex | null; reproduced: number[]; unrecorded: { index: number; preview: string }[]; passages: { index: number; recorded: boolean; issuedAt: number | null; receiptDigest: string | null }[]; signedFor?: number }>(`${p.base}/audit`, { method: "POST", body: JSON.stringify(body) }).catch((e) => ({ ok: false, reproduced: [], unrecorded: [], passages: [], error: (e as Error).message }));
+    const onLedger = (r as { basis?: string }).basis === "ledger";
+    const rr = r as { recorded?: number; answerId?: Hex; payer?: Hex | null };
+    out.push({
+      ...r,
+      publisher: p.name,
+      slug: p.slug,
+      recorded, // what this agent believes it recorded for this publisher
+      recordedByPublisher: typeof rr.recorded === "number" ? rr.recorded : undefined, // how many reproduced passages the publisher found recorded
+      // the publisher must have arrived at this answer and, if anything was recorded, at this agent as the one who recorded it
+      answerIdMatches: onLedger ? rr.answerId === a.id : undefined,
+      payerMatches: onLedger ? (rr.payer ? rr.payer.toLowerCase() === a.payer.toLowerCase() : !a.charges.some((c) => c.recordTx)) : undefined,
+    });
   }
   return out;
 }

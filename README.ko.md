@@ -18,7 +18,7 @@ HSK Chain Horizon Hackathon Seoul 트랙 2(Agent Payments & A2A Settlement) 제�
 
 ## 지금 상태
 
-- 컨트랙트와 전체 흐름이 HSK 테스트넷에서 동작한다. 컨트랙트 테스트 15개, 타입스크립트 테스트 56개.
+- 컨트랙트와 전체 흐름이 HSK 테스트넷에서 동작한다. 컨트랙트 테스트 15개, 타입스크립트 테스트 66개.
 - 데모는 실제 HSP 테스트 게이트웨이로 정산한다. 팀 이름은 `Footnote`, 토큰은 이더리움 Sepolia의 Circle 테스트 USDC다. 첫 결제는 외상 0.06달러에 대해 60013 단위를 서명했고, 게이트웨이가 [`0x547b7fd5…42e0`](https://sepolia.etherscan.io/tx/0x547b7fd5419f25f817957d3fcf3e1f313ef13df22295198825159cc3b27d42e0)로 실행했다. HSK 테스트넷 장부에 [보고](https://testnet-explorer.hskchain.net/tx/0x763c67d650f248f6d51e31444eca9aaea04d14a9a213d54c0dcbd7e3b940aff2)됐고, 출처 에이전트가 송금을 직접 확인한 뒤 [확정](https://testnet-explorer.hskchain.net/tx/0x6b0d30827a8435ac5a03e5b036e78c7feb85da68c3d0b30541250488593bb588)했다. 테스트는 같은 형식의 모의 게이트웨이로 돈다.
 - `.env`에 `ANTHROPIC_API_KEY`가 있으면 모델이 답변을 쓰고 두 모델이 인용을 판정한다. 없으면 원문 문장을 그대로 이어 붙인다.
 - 설계 변경은 구글의 Elephant-Goldfish Model 방식으로 진행했다. 설계 문서를 쓰고, 맥락 없는 검토자가 문서와 코드를 검토하고, 지적을 반영했다. 기록은 `docs/designs/reviews/`에 있다.

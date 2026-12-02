@@ -52,11 +52,16 @@ export async function findAuthorizationTx(reader: PublicClient, token: Hex, paye
 
 /**
  * Whether `txHash` moved at least `minValue` of `token` from `from` to `to`.
- * true / false for a mined transaction; undefined when the receipt is not available yet.
+ * true / false for a mined transaction; undefined when the receipt is not available yet, or when
+ * the transaction is not yet `minConfirmations` blocks deep (1 = in a block).
  */
-export async function transferIn(reader: PublicClient, txHash: Hex, token: Hex, from: Hex, to: Hex, minValue: bigint): Promise<boolean | undefined> {
+export async function transferIn(reader: PublicClient, txHash: Hex, token: Hex, from: Hex, to: Hex, minValue: bigint, minConfirmations = 1): Promise<boolean | undefined> {
   const receipt = await reader.getTransactionReceipt({ hash: txHash }).catch(() => null);
   if (!receipt) return undefined;
+  if (minConfirmations > 1) {
+    const head = await reader.getBlockNumber({ cacheTime: 0 }).catch(() => undefined);
+    if (head === undefined || head - receipt.blockNumber + 1n < BigInt(minConfirmations)) return undefined;
+  }
   if (receipt.status !== "success") return false;
   const pad = (a: Hex) => `0x${"0".repeat(24)}${getAddress(a).slice(2).toLowerCase()}`;
   return receipt.logs.some(

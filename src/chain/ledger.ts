@@ -105,6 +105,17 @@ export function recordCitations(account: PrivateKeyAccount, answerId: Hex, sourc
 }
 
 /** Every trusted source with the payTo registered for it right now. Read from the ledger only. */
+/** Who recorded citations for an answer id, or undefined when nobody has. */
+export async function answerPayerOf(answerId: Hex): Promise<Hex | undefined> {
+  const payer = (await publicClient().readContract({ address: settings.ledger(), abi: FootnoteLedgerAbi, functionName: "answerPayer", args: [answerId] })) as Hex;
+  return /^0x0+$/.test(payer) ? undefined : payer;
+}
+
+/** Whether a passage index of a source was recorded as cited by an answer. */
+export function citedOnChain(answerId: Hex, sourceId: Hex, index: number): Promise<boolean> {
+  return publicClient().readContract({ address: settings.ledger(), abi: FootnoteLedgerAbi, functionName: "cited", args: [answerId, sourceId, index] }) as Promise<boolean>;
+}
+
 export async function trustedPayees(): Promise<Payee[]> {
   const out: Payee[] = [];
   for (const sourceId of settings.trustedSources()) {
