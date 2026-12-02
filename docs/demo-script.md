@@ -1,17 +1,24 @@
-# Demo video script (about 2 minutes 30 seconds)
+# Demo video (v2, 1 minute 50 seconds, captions, no narration)
 
-Screen: http://43.200.46.88/ in a browser, 1280x720 or larger.
+Recorded on 2026-12-02 against the live site (http://43.200.46.88/) while it was connected to the HSP QA
+gateway. The payment shown is a real one: 0.100021 test USDC on Ethereum Sepolia, transaction
+`0x6b44a87b9c5f5c221681ca1fe6fb4b8c26758c7f587d10a41385ae9864ebb8ad`. Waiting for the model and for blocks is
+sped up; nothing else is edited.
 
-| Time | Screen | Say |
+| Scene | Screen | Caption |
 |---|---|---|
-| 0:00 | Home | AI answers from other people's writing, and small publishers get nothing back. Footnote is an answering agent that pays the sources it actually cites. |
-| 0:15 | Publishers page | A publisher registers three things on HSK Chain: the Merkle root of its passages, a price per citation, and a payout address. These three are our demo publishers. |
-| 0:35 | Home, type a question, press Ask | I ask a question. The agent gets passages with Merkle proofs from the publishers' agents and writes an answer. |
-| 0:50 | Answer with footnotes | Every sentence cites a passage. A citation is charged only if it passes three checks: the passage is in the content registered on-chain, the quote is word for word, and the passage supports the sentence. |
-| 1:10 | "Owed for this answer" table, click a transaction link | Citations that pass are recorded on HSK Chain. The contract checks the proofs again and adds price times count to the agent's tab. |
-| 1:25 | Tab table, press Settle | Now the agent pays. Each publisher's agent issues an HSP order. The answering agent re-reads the order from the gateway, compares payee and amount with the ledger, and signs. The gateway executes the payment. |
-| 1:50 | Settlements table | The agent reports the payment on-chain, and the publisher's agent confirms it only after checking with the gateway itself. Owed goes to zero, paid goes up. |
-| 2:05 | Receipt page, press audit | The answer is public, so each publisher can audit it against its own content and see anything that was used but not recorded. |
-| 2:20 | How it works page | Contract, agents and tests are in the repository. |
+| 1 | Home, status "HSP: QA gateway" | Footnote is an answering agent that pays the sources it actually cites. Citations are counted on HSK Chain and paid through HSP. |
+| 2 | Publishers | A publisher registers the Merkle root of its passages, a price per citation and a payout address on HSK Chain. |
+| 3 | A question is typed and asked | The agent first asks each publisher where its relevant passages are, then signs a receipt for the ones it wants to read. |
+| 4 | The answer with footnotes | Every sentence cites a passage. A citation is paid only if the passage is in the content registered on-chain, is quoted word for word, and supports the sentence (two models must agree). |
+| 5 | "Owed for this answer" | Citations that pass are recorded on HSK Chain; the contract checks the Merkle proofs again. A sentence the agent would not be paying for is left out of the answer. |
+| 6 | What the agent owes each publisher, Pay | Paying goes through the HSP gateway in three steps, with a person in between. |
+| 7 | Review card | Prepare: the publisher's agent states its terms as an HSP order; the answering agent reads it back and locks a quote. Before signing it compares recipient, amount, token and order with the ledger and the gateway's configuration. |
+| 8 | Approve and sign | Only now does the agent sign the EIP-3009 authorization and hand it to the gateway. |
+| 9 | Submit payment, states change | The gateway executes the transfer on Sepolia. The agent finds it on-chain, waits until it is two blocks deep, and reports it on HSK Chain. |
+| 10 | Settlements | The publisher's agent confirms only after it finds the transfer itself. |
+| 11 | Payment page | What the HSP gateway reported (status, team attribution, transaction) next to what was recorded on the ledger. |
+| 12 | Receipt page, audit | Any publisher can audit a published answer: it recomputes the answer id, finds its passages the answer repeats, and reads from the ledger whether each was recorded. |
+| 13 | End card | Live demo, repository, ledger address, how payments settle. |
 
-If the status label at the top right still says "local simulator" when you record, say once that the HSP QA gateway had not yet allow-listed the server and that the same code talks to the real gateway with one setting.
+The video file is not in the repository (`footnote-demo-v2.mp4`, 1920x1080).
