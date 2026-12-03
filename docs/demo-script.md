@@ -21,4 +21,4 @@ sped up; nothing else is edited.
 | 12 | Receipt page, audit | Any publisher can audit a published answer: it recomputes the answer id, finds its passages the answer repeats, and reads from the ledger whether each was recorded. |
 | 13 | End card | Live demo, repository, ledger address, how payments settle. |
 
-The video file is not in the repository (`footnote-demo-v2.mp4`, 1920x1080).
+The video is `docs/video/footnote-demo-v2.mp4` (1920x1080).

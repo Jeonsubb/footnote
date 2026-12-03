@@ -19,6 +19,8 @@ Built for the HSK Chain Horizon Hackathon Seoul, Track 2 (Agent Payments & A2A S
 > transfer itself. The gateway's replies from that payment are in `fixtures/`. A local stand-in with the same
 > tools and reply shapes is used by the tests. Details: [docs/hsp-flow.md](docs/hsp-flow.md).
 
+Demo video (1 min 50 s, recorded against the live site on the real HSP QA gateway): [docs/video/footnote-demo-v2.mp4](docs/video/footnote-demo-v2.mp4)
+
 ![An answer with footnotes, the three checks and what it owes](docs/img/04-answer.png)
 
 ## The problem
