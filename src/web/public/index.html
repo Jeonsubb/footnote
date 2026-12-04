@@ -3,27 +3,35 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0a0a0b">
 <title>Footnote</title>
 <meta name="description" content="An answering agent that pays the sources it actually cited, settled agent to agent through HSP on HSK Chain.">
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <header class="top">
-  <a class="brand" href="#/">Footnote</a>
+  <a class="brand" href="#/">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="17" height="17" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M9 17V7h6.5M9 12h5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+    Footnote
+  </a>
   <nav>
     <a href="#/" data-nav="ask">Ask</a>
+    <a href="#/settlements" data-nav="settlements">Settlements</a>
     <a href="#/publishers" data-nav="publishers">Publishers</a>
     <a href="#/how" data-nav="how">How it works</a>
-    <a href="#/operator" data-nav="operator">Operator</a>
   </nav>
-  <span id="status" class="status">checking…</span>
+  <a id="status" class="status" href="#/operator">checking…</a>
 </header>
 <main id="view"></main>
 <footer class="foot">
   <span>HSK Chain Horizon Hackathon Seoul, Track 2</span>
   <span id="foot-ledger"></span>
 </footer>
+<div id="panel-root"></div>
 <script src="/app.js" type="module"></script>
 </body>
 </html>
