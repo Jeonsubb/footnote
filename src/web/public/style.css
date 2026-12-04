@@ -352,7 +352,9 @@ dl.kv dd.mono { word-break: break-all; color: var(--body); }
 .h2row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .h2row h2 { margin-bottom: 12px; }
 ul.batch { list-style: none; margin: 14px 0 0; padding: 0; }
-.batch-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 14px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.batch-row { display: grid; grid-template-columns: minmax(150px, 1fr) auto minmax(0, 150px); gap: 14px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.batch-row > div:last-child { text-align: right; }
+.batch-row > div:last-child .tag { white-space: normal; display: inline-block; line-height: 1.35; }
 .batch-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .batch-amt { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
 .small.err { color: var(--no); }
