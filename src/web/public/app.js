@@ -99,9 +99,9 @@ function answerHtml(a, { full = false } = {}) {
         .join("")}</div>`
     : "";
   const charges = a.charges.length
-    ? `<table class="charges"><thead><tr><th>Owed for this answer</th><th class="num">Citations</th><th class="num">Price</th><th class="num">Amount</th><th>Recorded on HSK Chain</th></tr></thead><tbody>
+    ? `<div class="table-scroll"><table class="charges"><thead><tr><th>Owed for this answer</th><th class="num">Citations</th><th class="num">Price</th><th class="num">Amount</th><th>Recorded on HSK Chain</th></tr></thead><tbody>
         ${a.charges.map((c) => `<tr><td>${esc(c.publisher)}</td><td class="num">${c.count}</td><td class="num">${usd(c.pricePerCitation)}</td><td class="num">${usd(c.amount)}</td><td>${c.recordTx ? tx(c.recordTx) : `<span class="tag no">failed</span> <span class="small">${esc(c.error)}</span>`}</td></tr>`).join("")}
-      </tbody></table>`
+      </tbody></table></div>`
     : `<p class="msg">No citation passed all three checks, so this answer owes nothing.</p>`;
   return `<div class="card answer">
       ${full ? "" : `<p class="q">${esc(a.question)}</p>`}
@@ -123,7 +123,7 @@ function flowHtml(a, ledger) {
   return `<ol class="flow">
     ${step(cited ? "done" : "idle", "Cited", plural(cited, "citation"))}
     ${step(!cited ? "idle" : passed === cited ? "done" : passed ? "part" : "fail", "Checked", `${passed} of ${cited} passed`)}
-    ${step(!a.charges.length ? "idle" : failed.length ? "fail" : "done", "Recorded on HSK Chain", !a.charges.length ? "nothing to record" : failed.length ? `${failed.length} failed` : a.charges.map((c) => tx(c.recordTx)).join(" "))}
+    ${step(!a.charges.length ? "idle" : failed.length ? "fail" : "done", "Recorded on HSK Chain", !a.charges.length ? "nothing to record" : failed.length ? `${failed.length} failed` : a.charges.map((c) => `<span class="hash">${tx(c.recordTx)}</span>`).join(""))}
     ${step(!a.charges.length ? "idle" : !rows.length ? "idle" : open.length ? "part" : "done", "Paid through HSP", !a.charges.length ? "nothing owed" : !rows.length ? "unknown" : open.length ? "awaiting payment" : "publisher tab settled", open.map((r) => esc(r.name)).join(", "))}
   </ol>`;
 }
@@ -145,7 +145,7 @@ function gatewayLine(s) {
 function settlementsHtml(list) {
   if (!list.length) return "";
   return `<h2>History</h2><div class="card"><table class="settlements"><thead><tr><th>Publisher</th><th class="num">Amount</th><th>HSP payment</th><th>Transfer</th><th>Report</th><th>Confirmation</th></tr></thead><tbody>
-    ${list.map((s) => `<tr><td>${esc(s.publisher)}<div class="small">${when(s.createdAt)}${s.hspMode === "sim" ? " · simulator" : ""}</div></td><td class="num">${usd(s.amount)}</td><td><span class="mono orderid">${esc(s.paymentRequestId ?? "")}</span>${gatewayLine(s)}</td><td>${s.settleChainId && s.settleChainId !== status.chain.id ? otherChainTx(s.settleChainId, s.settleTx) : tx(s.settleTx)}</td><td>${tx(s.reportTx)}</td><td>${s.confirmTx ? tx(s.confirmTx) : ""} ${stateTag(s.status)}${s.note ? `<div class="small">${esc(s.note)}</div>` : ""}</td></tr>`).join("")}
+    ${list.map((s) => `<tr><td>${esc(s.publisher)}<div class="small">${when(s.createdAt)}${s.hspMode === "sim" ? " · simulator" : ""}</div></td><td class="num">${usd(s.amount)}</td><td><span class="mono orderid" title="${esc(s.paymentRequestId ?? "")}">${esc(s.paymentRequestId ?? "")}</span>${gatewayLine(s)}</td><td>${s.settleChainId && s.settleChainId !== status.chain.id ? otherChainTx(s.settleChainId, s.settleTx) : tx(s.settleTx)}</td><td>${tx(s.reportTx)}</td><td>${s.confirmTx ? tx(s.confirmTx) : ""} ${stateTag(s.status)}${s.note ? `<div class="small">${esc(s.note)}</div>` : ""}</td></tr>`).join("")}
   </tbody></table></div>`;
 }
 
@@ -435,7 +435,7 @@ async function receiptView(id) {
         if (r.payerMatches === false) return `<span class="tag no">recorded by another address</span><div class="small mono">${esc(r.payer ?? "nobody")}</div>`;
         return r.ok ? '<span class="tag ok">nothing unrecorded</span>' : `<span class="tag no">${r.unrecorded.length} unrecorded</span><div class="small">${r.unrecorded.map((u) => `passage #${u.index}: ${esc(u.preview)}`).join("<br>")}</div>`;
       };
-      out.innerHTML = `<table style="margin-top:10px"><thead><tr><th>Publisher</th><th class="num">Reproduced in the answer</th><th class="num">Of those, recorded</th><th>Result</th></tr></thead><tbody>${rows.map((r) => `<tr><td>${esc(r.publisher)}<div class="small">${esc(basis(r))}</div></td><td class="num">${(r.reproduced ?? []).length}<div class="small">${signed(r)}</div></td><td class="num">${r.recordedByPublisher ?? ""}</td><td>${verdict(r)}</td></tr>`).join("")}</tbody></table>`;
+      out.innerHTML = `<div class="table-scroll"><table class="audit"><thead><tr><th>Publisher</th><th class="num">Reproduced in the answer</th><th class="num">Of those, recorded</th><th>Result</th></tr></thead><tbody>${rows.map((r) => `<tr><td>${esc(r.publisher)}<div class="small">${esc(basis(r))}</div></td><td class="num">${(r.reproduced ?? []).length}<div class="small">${signed(r)}</div></td><td class="num">${r.recordedByPublisher ?? ""}</td><td>${verdict(r)}</td></tr>`).join("")}</tbody></table></div>`;
     } catch (e) {
       out.innerHTML = `<p class="msg err">${esc(e.message)}</p>`;
     }

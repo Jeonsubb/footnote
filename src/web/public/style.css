@@ -128,7 +128,10 @@ a.src:hover { text-decoration: underline; text-decoration-color: var(--line-hi);
 .leftout-head { color: var(--sub); margin-bottom: 10px; }
 .leftout-item { margin: 0 0 12px; }
 .leftout-item s { color: var(--sub); }
-table.charges { margin-top: 24px; }
+.table-scroll { margin-top: 24px; overflow-x: auto; }
+td:first-child { min-width: 140px; }
+table.charges td:last-child { white-space: nowrap; }
+table.audit td:first-child, table.audit td:last-child { min-width: 180px; }
 .answer-foot { margin: 18px 0 0; font-size: 0.84rem; color: var(--sub); }
 
 /* receipt page */
@@ -142,6 +145,7 @@ h1.question { font-size: 1.9rem; max-width: 24em; margin-bottom: 10px; }
 .step { border-top: 2px solid var(--line); padding-top: 10px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .step-label { font-size: 0.78rem; color: var(--sub); }
 .step-value { font-size: 0.92rem; color: var(--ink); overflow-wrap: anywhere; }
+.step-value .hash { display: block; white-space: nowrap; }
 .step-sub { font-size: 0.78rem; color: var(--sub); }
 .step.done { border-top-color: var(--ink); }
 .step.part { border-top-color: var(--warn); }
@@ -265,6 +269,7 @@ button.icon:hover:not(:disabled) { background: rgba(255, 255, 255, 0.06); color:
   display: inline-flex; align-items: center; gap: 6px;
   font-size: 0.78rem; font-weight: 500; line-height: 1.5;
   border-radius: 5px; padding: 2px 8px; color: var(--body); background: rgba(255, 255, 255, 0.05); border: 0;
+  white-space: nowrap;
 }
 .chk.ok, .tag.ok { color: var(--ok); background: rgba(111, 207, 151, 0.1); }
 .chk.no, .tag.no { color: var(--no); background: rgba(240, 123, 114, 0.1); }
@@ -284,7 +289,7 @@ tr:last-child td { border-bottom: 0; padding-bottom: 0; }
 td.num, th.num { text-align: right; white-space: nowrap; }
 td.num { font-variant-numeric: tabular-nums; }
 td a.mono { white-space: nowrap; }
-td .orderid { font-size: 0.78em; word-break: break-all; color: var(--sub); }
+td .orderid { display: block; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.78em; color: var(--sub); }
 table.settlements td:first-child { min-width: 150px; }
 
 .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 52px 0 14px; }
