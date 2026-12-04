@@ -131,7 +131,7 @@ Three publishers are registered for the demo. One is a real post from the projec
 
 Built on 2026-12-04 after the submission, following [design 004](docs/designs/004-beyond-the-demo.md) and its
 [fresh review](docs/designs/reviews/004-round1.md). It runs **beside** the v1 demo, at `http://43.200.46.88/v2/`,
-with its own ledger, keys and state, against the HSP simulator. The v1 demo and its nine real HSP payments are untouched.
+with its own ledger, keys and state, against the HSP simulator. The v1 demo and its real HSP payments (ten as of 2026-12-05) are untouched.
 
 | | |
 |---|---|
