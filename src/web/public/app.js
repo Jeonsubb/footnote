@@ -223,10 +223,12 @@ function renderPanel() {
 
 async function reloadPanel() {
   if (!panel.intent) return;
+  const before = panel.intent.state;
   const fresh = (await api("/api/settle/intents").catch(() => [])).find((x) => x.id === panel.intent.id);
   if (!panel.intent) return; // closed while loading
   if (fresh) panel.intent = fresh;
   renderPanel();
+  if (fresh && fresh.state !== before) panel.onClose?.(); // the page behind follows the payment (owed, paid, history)
 }
 
 async function panelAct(btn) {
@@ -274,6 +276,9 @@ window.addEventListener("hashchange", () => panel.intent && closePanel());
 // ---------------------------------------------------------------------------------------------
 // Settlements page: how much is owed and paid, what is waiting for a person, and every payment so far.
 const sum = (xs) => xs.reduce((s, x) => s + BigInt(x), 0n);
+// Payments made through the real HSP gateway and confirmed by the publisher. Early test payments
+// through the local simulator are on the ledger too, but are not counted here.
+const hspPaid = (sets) => sets.filter((s) => s.hspMode === "real" && s.status === "confirmed");
 const pct = (part, whole) => (whole > 0n ? Number((part * 10000n) / whole) / 100 : 0);
 
 function tabBar(r) {
@@ -296,7 +301,7 @@ async function settlementsView() {
     const busy = new Set(open.map((i) => i.sourceId));
     body.innerHTML = `<div class="stats">
         <div><span class="stat-label">Owed now</span><span class="stat-value">${usd(sum(rows.map((r) => r.outstanding)))}</span></div>
-        <div><span class="stat-label">Paid to publishers</span><span class="stat-value">${usd(sum(rows.map((r) => r.tab.paid)))}</span></div>
+        <div><span class="stat-label">Paid through HSP</span><span class="stat-value">${usd(sum(hspPaid(sets).map((x) => x.amount)))}</span><span class="small">${plural(hspPaid(sets).length, "payment")}, confirmed by publishers</span></div>
         <div><span class="stat-label">Waiting for you</span><span class="stat-value">${open.length}</span></div>
       </div>
       ${open.length ? `<h2>Waiting for you</h2><div class="card list">${open.map((i) => `<div class="list-row"><div><div class="src">${esc(i.publisher)}</div><div class="small">${usd(i.amount)} · ${tokenAmount(i.tokenTotalRaw, i.token)}</div></div>${stateTag(i.state)}<button class="plain" data-open="${esc(i.id)}">Review</button></div>`).join("")}</div>` : ""}
@@ -348,14 +353,14 @@ async function askView() {
       </div>
     </section>
     <div id="latest"></div>
-    <div class="stats" id="home-stats"><div><span class="stat-label">Citations recorded</span><span class="stat-value">–</span></div><div><span class="stat-label">Paid to publishers</span><span class="stat-value">–</span></div><div><span class="stat-label">Publishers</span><span class="stat-value">–</span></div></div>
+    <div class="stats" id="home-stats"><div><span class="stat-label">Citations recorded</span><span class="stat-value">–</span></div><div><span class="stat-label">Paid through HSP</span><span class="stat-value">–</span></div><div><span class="stat-label">Publishers</span><span class="stat-value">–</span></div></div>
     <div class="row"><h2>Recent answers</h2></div>
     <div class="card list" id="recent"><p class="msg">Loading…</p></div>
     <div class="row"><h2>How it works</h2><a class="more" href="#/how">Read the details</a></div>
     <ol class="mini-steps">${HOME_STEPS.map(([t, d], i) => `<li><span class="n">${i + 1}</span><b>${t}</b><p>${d}</p></li>`).join("")}</ol>`;
   stopField = mountField(view.querySelector(".hero-field"));
   const refresh = async () => {
-    const [answers, rows] = await Promise.all([api("/api/answers?limit=6"), api("/api/ledger").catch(() => null)]);
+    const [answers, rows, sets] = await Promise.all([api("/api/answers?limit=6"), api("/api/ledger").catch(() => null), api("/api/settlements").catch(() => [])]);
     const recent = document.getElementById("recent");
     if (!recent) return; // the view changed while loading
     recent.innerHTML = answers.length
@@ -364,7 +369,7 @@ async function askView() {
           .join("")
       : `<p class="msg">No answers yet. Ask the first question above.</p>`;
     if (rows) {
-      const values = [String(sum(rows.map((r) => r.tab.citations))), usd(sum(rows.map((r) => r.tab.paid))), String(rows.length)];
+      const values = [String(sum(rows.map((r) => r.tab.citations))), usd(sum(hspPaid(sets).map((x) => x.amount))), String(rows.length)];
       document.querySelectorAll("#home-stats .stat-value").forEach((el, k) => (el.textContent = values[k]));
     }
   };
