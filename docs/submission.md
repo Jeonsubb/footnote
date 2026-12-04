@@ -57,7 +57,7 @@ Designed with Google's Elephant-Goldfish Model: design documents first, reviewed
 
 ### Status
 
-Contract deployed, whole flow running on HSK Chain testnet; 15 contract tests and 70 TypeScript tests, including end-to-end tests on a local chain. Payments go through the real HSP QA gateway under the merchant name `Footnote`; the first one is Sepolia transaction `0x547b7fd5419f25f817957d3fcf3e1f313ef13df22295198825159cc3b27d42e0` (`attribution_verified: true`), reported and confirmed on the ledger on HSK Chain testnet.
+FootnoteLedger is deployed on HSK Chain mainnet at `0xff613d2486b48d122d5db72ccca38f37555101b4` (chain 177), with the three demo publishers registered. Contract deployed, whole flow running on HSK Chain testnet; 15 contract tests and 70 TypeScript tests, including end-to-end tests on a local chain. Payments go through the real HSP QA gateway under the merchant name `Footnote`; the first one is Sepolia transaction `0x547b7fd5419f25f817957d3fcf3e1f313ef13df22295198825159cc3b27d42e0` (`attribution_verified: true`), reported and confirmed on the ledger on HSK Chain testnet.
 
 ### Team
 

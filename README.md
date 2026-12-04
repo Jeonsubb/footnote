@@ -108,6 +108,14 @@ The merchant name, the paying address and every recipient are fixed by the opera
 
 ## What is deployed
 
+HSK Chain mainnet (chain id 177), deployed 2026-12-04 for the demo day:
+
+| Contract | Address |
+|---|---|
+| FootnoteLedger | [`0xff613d2486b48d122d5db72ccca38f37555101b4`](https://hashkey.blockscout.com/address/0xff613d2486b48d122d5db72ccca38f37555101b4) |
+
+The three demo publishers are registered there too. The live demo and its seven HSP payments use the testnet ledger below.
+
 HSK Chain testnet (chain id 133):
 
 | Contract | Address |

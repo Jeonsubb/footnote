@@ -1,0 +1,9 @@
+{
+  "chainId": 177,
+  "deployer": "0x826a8a1B7613EC746d70eD3A5442F39Ff20B5f81",
+  "FootnoteLedger": {
+    "address": "0xff613d2486b48d122d5db72ccca38f37555101b4",
+    "tx": "0x2c4523f544417d29263e7e4727d42482416f4b8403753849ad5b0e0ccc8c9805",
+    "block": 31014292
+  }
+}
