@@ -207,8 +207,8 @@ HSP_MODE=real npm run hsp:probe   # lists the gateway's tools, schemas and chain
 ## Tests
 
 ```sh
-npm test                 # 70 tests; 33 of them run the whole flow on a local anvil chain
-npm run test:contracts   # 15 Foundry tests (needs: cd contracts && forge install foundry-rs/forge-std --no-git)
+npm test                 # 134 tests; two suites run the whole flow on local anvil chains (v1 flows and design 004)
+npm run test:contracts   # 36 Foundry tests (needs: cd contracts && forge install foundry-rs/forge-std --no-git)
 ```
 
 The local end-to-end tests deploy both contracts, register the publishers, answer a question, record citations and pay in three steps through the simulated gateway. They also cover what must not happen: two prepares at once give one quote; two submits at once move money once; a quote that runs out before approval is never signed; a signature that was given but never submitted blocks further payment until the chain's clock is past its validity, and only then is a fresh order paid, once; a stranger's source on the ledger is ignored; an unsigned or replayed invoice request is refused; the publisher rejects a report only on proof and stays undecided when it cannot see the transaction yet; passage text is not served without a signed receipt, and a receipt works once.
