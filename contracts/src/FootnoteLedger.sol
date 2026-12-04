@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-/// @title FootnoteLedger (v2)
+/// @title FootnoteLedger (v3)
 /// @notice Publishers register a content root, a price per citation and a price per read, with a bond.
 ///         A paying agent records what its answers cited, either one answer at a time with a Merkle
 ///         proof per passage, or many citations at once as a batch whose contents it publishes. It may
@@ -10,13 +10,16 @@ pragma solidity ^0.8.24;
 ///         payment and the publisher confirms it after checking the transfer. A publisher can file a
 ///         public claim, backed by the payer's own signature over the answer id, that the answer used
 ///         passages without recording them; the payer accepts (the citations are recorded at the price
-///         of the day the claim was filed) or refutes it.
+///         of the day the claim was filed) or refutes it. v3 adds a training licence (a price per passage
+///         ingested for training, recorded like reads), the content root of every version, and an arbiter
+///         a claimant can escalate a refuted or unanswered claim to, for a fee (design 005).
 contract FootnoteLedger {
     struct Source {
         address owner; // who may change terms, confirm payments, file claims, retire and withdraw the bond
         address payTo; // where HSP payments must go
         uint64 pricePerCitation; // token base units (6 decimals for USDC)
         uint64 pricePerRead; // token base units per passage served; 0 means reads are free
+        uint64 pricePerTrain; // token base units per passage ingested for training; 0 means not licensed for training
         uint32 passageCount;
         uint32 version; // bumped whenever the content root changes
         bool active;
@@ -34,6 +37,7 @@ contract FootnoteLedger {
         uint64 citations; // lifetime citations: proven per answer, batched, and accepted claims
         uint64 batched; // part of `citations` recorded through batches (without on-chain proofs)
         uint64 reads; // lifetime passages paid for as reads (not part of `citations`)
+        uint64 trained; // lifetime passages paid for as training ingestion (not part of `citations` or `reads`)
     }
 
     enum Status {
@@ -74,7 +78,12 @@ contract FootnoteLedger {
         Open,
         Accepted,
         Refuted,
-        Withdrawn
+        Withdrawn,
+        Escalated,
+        Upheld,
+        Dismissed,
+        Expired,
+        Mooted
     }
 
     struct Claim {
@@ -82,21 +91,38 @@ contract FootnoteLedger {
         address payer; // whose answer the claim is about
         address claimant; // the source owner or payTo that filed it
         bytes32 answerId;
-        uint64 price; // price per citation when the claim was filed; acceptance charges this
+        uint64 price; // price per citation when the claim was filed; acceptance charges this, a ruling at most this
         uint32 version; // content version the indexes refer to
         uint64 filedAt;
-        uint64 decidedAt;
+        uint64 decidedAt; // last change of status
+        uint64 refutedAt;
+        uint64 escalatedAt;
+        uint64 ruledAt;
         ClaimStatus status;
-        uint32[] indexes; // no duplicates
+        uint32[] indexes; // strictly ascending
         string evidenceUri;
+        bytes32 evidenceHash; // hash of the evidence file at evidenceUri, committed at filing
+        bytes32 rulingHash; // hash of the arbiter's published ruling record
+        address escalator; // who paid the escalation fee
     }
 
     uint256 public constant BOND_DELAY = 7 days;
     uint256 public constant MAX_CLAIM_INDEXES = 16;
     /// secp256k1 n / 2: a signature with a larger s is the malleable twin of another one
     uint256 private constant HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
+    /// A refuted claim can be escalated within this time; an open claim the payer has not answered, after it.
+    uint256 public constant ESCALATION_WINDOW = 7 days;
+    /// An escalated claim not ruled within this time expires (the fee goes back to the escalator).
+    uint256 public constant RULING_DEADLINE = 14 days;
+    uint256 public constant MAX_REASON_BYTES = 280;
     /// Smallest bond, in native currency (wei), a source must deposit to register.
     uint256 public immutable minBond;
+    /// Who rules escalated claims; zero means claims cannot be escalated.
+    address public immutable arbiter;
+    /// Native currency (wei) a claimant pays to escalate; returned unless the arbiter dismisses the claim.
+    uint256 public immutable escalationFee;
+    /// Seconds between escalation and the earliest ruling, so the payer has time to answer.
+    uint256 public immutable rulingDelay;
 
     mapping(bytes32 => Source) private _sources;
     bytes32[] public sourceIds;
@@ -116,10 +142,18 @@ contract FootnoteLedger {
     mapping(bytes32 => bool) public batchRootUsed;
     /// recordKey(payer, sourceId, receiptsRoot) => recorded.
     mapping(bytes32 => bool) public readsRootUsed;
+    /// recordKey(payer, sourceId, receiptsRoot) => recorded as training ingestion.
+    mapping(bytes32 => bool) public trainRootUsed;
+    /// sourceId => version => content root of that version.
+    mapping(bytes32 => mapping(uint32 => bytes32)) private _versionRoots;
 
     Claim[] private _claims;
-    /// keccak256(payer, answerId, sourceId) => claimId + 1 of the open claim, 0 when none is open.
+    /// claimKey(payer, answerId, sourceId) => claimId + 1 of the open or escalated claim, 0 when none.
     mapping(bytes32 => uint256) private _openClaim;
+    /// claimKey => a claim there was refuted, escalated, ruled, expired or mooted: no new claim can be filed.
+    mapping(bytes32 => bool) public claimClosed;
+    /// Escalation fees owed back, withdrawn with withdrawCredit.
+    mapping(address => uint256) private _credit;
 
     event SourceRegistered(
         bytes32 indexed sourceId,
@@ -127,6 +161,7 @@ contract FootnoteLedger {
         address payTo,
         uint64 pricePerCitation,
         uint64 pricePerRead,
+        uint64 pricePerTrain,
         bytes32 contentRoot,
         uint32 passageCount,
         uint128 bond,
@@ -137,6 +172,7 @@ contract FootnoteLedger {
         address payTo,
         uint64 pricePerCitation,
         uint64 pricePerRead,
+        uint64 pricePerTrain,
         bytes32 contentRoot,
         uint32 passageCount,
         uint32 version,
@@ -155,6 +191,10 @@ contract FootnoteLedger {
     event ReadsRecorded(
         address indexed payer, bytes32 indexed sourceId, bytes32 receiptsRoot, uint32 passages, uint64 price, uint128 amount, uint32 version, string uri
     );
+    /// Like ReadsRecorded, for passages ingested for training under usage-1 receipts.
+    event TrainingRecorded(
+        address indexed payer, bytes32 indexed sourceId, bytes32 receiptsRoot, uint32 passages, uint64 price, uint128 amount, uint32 version, string uri
+    );
     event PaymentReported(
         uint256 indexed settlementId, address indexed payer, bytes32 indexed sourceId, uint128 amount, bytes32 hspPaymentId, bytes32 settleTx, uint64 settleChainId
     );
@@ -170,11 +210,19 @@ contract FootnoteLedger {
         uint64 price,
         uint32 version,
         uint32[] indexes,
-        string evidenceUri
+        string evidenceUri,
+        bytes32 evidenceHash
     );
     event ClaimAccepted(uint256 indexed claimId, bytes32 indexed sourceId, address indexed payer, bytes32 answerId, uint32 count, uint128 amount);
     event ClaimRefuted(uint256 indexed claimId, bytes32 indexed sourceId, address indexed payer, string reason);
     event ClaimWithdrawn(uint256 indexed claimId, bytes32 indexed sourceId, address indexed by);
+    event ClaimEscalated(uint256 indexed claimId, bytes32 indexed sourceId, address indexed escalator, uint256 fee);
+    /// `indexes` are the ones the arbiter upheld; `charged` how many of them were charged (the rest were recorded meanwhile).
+    event ClaimRuled(
+        uint256 indexed claimId, bytes32 indexed sourceId, address indexed payer, uint8 status, uint32[] indexes, uint32 charged, uint64 price, uint128 amount, bytes32 rulingHash, string reason
+    );
+    event ClaimExpired(uint256 indexed claimId, bytes32 indexed sourceId);
+    event CreditWithdrawn(address indexed to, uint256 amount);
 
     error SourceExists();
     error UnknownSource();
@@ -201,9 +249,21 @@ contract FootnoteLedger {
     error UnknownBatch();
     error BadSignature();
     error ClaimOpen(uint256 claimId);
+    error ClaimClosed();
+    error TrainingFree();
+    error NoArbiter();
+    error NotArbiter();
+    error BadFee();
+    error TooEarly();
+    error TooLate();
+    error NoCredit();
+    error CreditTransferFailed();
 
-    constructor(uint256 minBond_) {
+    constructor(uint256 minBond_, address arbiter_, uint256 escalationFee_, uint256 rulingDelay_) {
         minBond = minBond_;
+        arbiter = arbiter_;
+        escalationFee = escalationFee_;
+        rulingDelay = rulingDelay_;
     }
 
     // ---------------------------------------------------------------- sources
@@ -215,6 +275,7 @@ contract FootnoteLedger {
         address payTo,
         uint64 pricePerCitation,
         uint64 pricePerRead,
+        uint64 pricePerTrain,
         bytes32 contentRoot,
         uint32 passageCount,
         string calldata uri
@@ -227,14 +288,16 @@ contract FootnoteLedger {
         s.payTo = payTo;
         s.pricePerCitation = pricePerCitation;
         s.pricePerRead = pricePerRead;
+        s.pricePerTrain = pricePerTrain;
         s.passageCount = passageCount;
         s.version = 1;
         s.active = true;
         s.bond = uint128(msg.value);
         s.contentRoot = contentRoot;
         s.uri = uri;
+        _versionRoots[sourceId][1] = contentRoot;
         sourceIds.push(sourceId);
-        emit SourceRegistered(sourceId, msg.sender, payTo, pricePerCitation, pricePerRead, contentRoot, passageCount, uint128(msg.value), uri);
+        emit SourceRegistered(sourceId, msg.sender, payTo, pricePerCitation, pricePerRead, pricePerTrain, contentRoot, passageCount, uint128(msg.value), uri);
     }
 
     function updateSource(
@@ -242,6 +305,7 @@ contract FootnoteLedger {
         address payTo,
         uint64 pricePerCitation,
         uint64 pricePerRead,
+        uint64 pricePerTrain,
         bytes32 contentRoot,
         uint32 passageCount,
         bool active,
@@ -250,15 +314,19 @@ contract FootnoteLedger {
         Source storage s = _ownedSource(sourceId);
         if (s.retired) revert Retired();
         if (payTo == address(0) || contentRoot == bytes32(0) || passageCount == 0) revert BadInput();
-        if (contentRoot != s.contentRoot) s.version += 1;
+        if (contentRoot != s.contentRoot) {
+            s.version += 1;
+            _versionRoots[sourceId][s.version] = contentRoot;
+        }
         s.payTo = payTo;
         s.pricePerCitation = pricePerCitation;
         s.pricePerRead = pricePerRead;
+        s.pricePerTrain = pricePerTrain;
         s.contentRoot = contentRoot;
         s.passageCount = passageCount;
         s.active = active;
         s.uri = uri;
-        emit SourceUpdated(sourceId, payTo, pricePerCitation, pricePerRead, contentRoot, passageCount, s.version, active, uri);
+        emit SourceUpdated(sourceId, payTo, pricePerCitation, pricePerRead, pricePerTrain, contentRoot, passageCount, s.version, active, uri);
     }
 
     /// @notice Takes a source out for good. Nothing new can be recorded against it; tabs already owed can
@@ -384,19 +452,50 @@ contract FootnoteLedger {
         returns (uint128 amount)
     {
         Source storage s = _sources[sourceId];
+        amount = _recordReceipts(s, sourceId, receiptsRoot, passages, expectedReadPrice, expectedVersion, s.pricePerRead, false);
+        _tabs[msg.sender][sourceId].reads += passages;
+        emit ReadsRecorded(msg.sender, sourceId, receiptsRoot, passages, s.pricePerRead, amount, s.version, uri);
+    }
+
+    /// @notice Pay for `passages` passages ingested for training under the usage-1 receipts listed at `uri`
+    ///         (same leaf and root rules as recordReads). Proves which passages a key ingested under which
+    ///         terms, and that it paid for them; it does not prove what a model learned.
+    function recordTraining(bytes32 sourceId, bytes32 receiptsRoot, uint32 passages, uint64 expectedTrainPrice, uint32 expectedVersion, string calldata uri)
+        external
+        returns (uint128 amount)
+    {
+        Source storage s = _sources[sourceId];
+        amount = _recordReceipts(s, sourceId, receiptsRoot, passages, expectedTrainPrice, expectedVersion, s.pricePerTrain, true);
+        _tabs[msg.sender][sourceId].trained += passages;
+        emit TrainingRecorded(msg.sender, sourceId, receiptsRoot, passages, s.pricePerTrain, amount, s.version, uri);
+    }
+
+    /// Shared by reads and training: terms as seen, a priced usage, a root not used before for either usage.
+    function _recordReceipts(
+        Source storage s,
+        bytes32 sourceId,
+        bytes32 receiptsRoot,
+        uint32 passages,
+        uint64 expectedPrice,
+        uint32 expectedVersion,
+        uint64 price,
+        bool training
+    ) private returns (uint128 amount) {
         if (s.owner == address(0)) revert UnknownSource();
         if (!s.active) revert Inactive();
-        if (s.pricePerRead != expectedReadPrice || s.version != expectedVersion) revert TermsChanged();
-        if (s.pricePerRead == 0) revert ReadsFree();
+        if (price != expectedPrice || s.version != expectedVersion) revert TermsChanged();
+        if (price == 0) {
+            if (training) revert TrainingFree();
+            revert ReadsFree();
+        }
         if (passages == 0 || receiptsRoot == bytes32(0)) revert BadInput();
         bytes32 key = recordKey(msg.sender, sourceId, receiptsRoot);
-        if (readsRootUsed[key]) revert AlreadyRecorded();
-        readsRootUsed[key] = true;
-        amount = uint128(passages) * uint128(s.pricePerRead);
-        Tab storage t = _tabs[msg.sender][sourceId];
-        t.due += amount;
-        t.reads += passages;
-        emit ReadsRecorded(msg.sender, sourceId, receiptsRoot, passages, s.pricePerRead, amount, s.version, uri);
+        // a root paid for as reads cannot be paid for again as training, nor the other way round
+        if (readsRootUsed[key] || trainRootUsed[key]) revert AlreadyRecorded();
+        if (training) trainRootUsed[key] = true;
+        else readsRootUsed[key] = true;
+        amount = uint128(passages) * uint128(price);
+        _tabs[msg.sender][sourceId].due += amount;
     }
 
     // ------------------------------------------------------------- settlement
@@ -477,17 +576,23 @@ contract FootnoteLedger {
     // ----------------------------------------------------------------- claims
 
     /// @notice The source owner or payTo states publicly that `payer`'s answer `answerId` used these
-    ///         passages (at most 16, no duplicates, current content version) without recording them.
+    ///         passages (1 to 16, strictly ascending, current content version) without recording them.
     ///         `payerSig` is the payer's EIP-191 personal_sign over the 32-byte answer id, which the
     ///         payer publishes with every answer: a claim can only name an answer the payer really gave.
-    ///         One open claim per (payer, answer, source). There is no arbiter: the payer accepts (the
-    ///         citations are recorded at the price stored here) or refutes it.
-    function fileClaim(bytes32 sourceId, address payer, bytes32 answerId, uint32[] calldata indexes, string calldata evidenceUri, bytes calldata payerSig)
-        external
-        returns (uint256 claimId)
-    {
+    ///         `evidenceHash` commits to the evidence file at `evidenceUri`. One open claim per (payer,
+    ///         answer, source); once a claim there was refuted, escalated, ruled, expired or mooted, no new
+    ///         claim can be filed for that triple (a withdrawn one does not close it).
+    function fileClaim(
+        bytes32 sourceId,
+        address payer,
+        bytes32 answerId,
+        uint32[] calldata indexes,
+        string calldata evidenceUri,
+        bytes32 evidenceHash,
+        bytes calldata payerSig
+    ) external returns (uint256 claimId) {
         _checkFiling(sourceId, payer, answerId, indexes, payerSig);
-        claimId = _storeClaim(sourceId, payer, answerId, indexes, evidenceUri);
+        claimId = _storeClaim(sourceId, payer, answerId, indexes, evidenceUri, evidenceHash);
         _emitFiled(claimId);
     }
 
@@ -498,12 +603,14 @@ contract FootnoteLedger {
         if (msg.sender != s.owner && msg.sender != s.payTo) revert NotSourceOwner();
         if (payer == address(0)) revert BadInput();
         if (answerSigner(answerId, payerSig) != payer) revert BadSignature();
-        uint256 open = _openClaim[claimKey(payer, answerId, sourceId)];
+        bytes32 key = claimKey(payer, answerId, sourceId);
+        if (claimClosed[key]) revert ClaimClosed();
+        uint256 open = _openClaim[key];
         if (open != 0) revert ClaimOpen(open - 1);
         _checkClaimIndexes(_cited[payer][answerId][sourceId], indexes, s.passageCount);
     }
 
-    function _storeClaim(bytes32 sourceId, address payer, bytes32 answerId, uint32[] calldata indexes, string calldata evidenceUri)
+    function _storeClaim(bytes32 sourceId, address payer, bytes32 answerId, uint32[] calldata indexes, string calldata evidenceUri, bytes32 evidenceHash)
         private
         returns (uint256 claimId)
     {
@@ -518,70 +625,196 @@ contract FootnoteLedger {
         c.price = s.pricePerCitation;
         c.version = s.version;
         c.filedAt = uint64(block.timestamp);
+        c.decidedAt = uint64(block.timestamp);
         c.status = ClaimStatus.Open;
         c.indexes = indexes;
         c.evidenceUri = evidenceUri;
+        c.evidenceHash = evidenceHash;
     }
 
     function _emitFiled(uint256 claimId) private {
         Claim storage c = _claims[claimId];
-        emit ClaimFiled(claimId, c.sourceId, c.payer, c.answerId, c.claimant, c.price, c.version, c.indexes, c.evidenceUri);
+        emit ClaimFiled(claimId, c.sourceId, c.payer, c.answerId, c.claimant, c.price, c.version, c.indexes, c.evidenceUri, c.evidenceHash);
     }
 
     function _checkClaimIndexes(mapping(uint32 => bool) storage seen, uint32[] calldata indexes, uint32 passageCount) private view {
         if (indexes.length == 0 || indexes.length > MAX_CLAIM_INDEXES) revert BadInput();
         for (uint256 i = 0; i < indexes.length; i++) {
             uint32 idx = indexes[i];
-            if (idx >= passageCount) revert BadInput();
-            for (uint256 j = 0; j < i; j++) if (indexes[j] == idx) revert BadInput();
+            if (idx >= passageCount || (i > 0 && idx <= indexes[i - 1])) revert BadInput(); // in range, strictly ascending
             if (seen[idx]) revert AlreadyCited(idx);
         }
     }
 
-    /// @notice The named payer accepts: the claimed passages are recorded as citations of that answer at
-    ///         the price stored when the claim was filed. Works even if the source was retired or its
-    ///         terms changed since. Reverts if any passage was recorded for that answer in the meantime.
+    /// @notice The named payer accepts an open or escalated claim: the claimed passages are recorded as
+    ///         citations of that answer at the price stored when the claim was filed. Works even if the
+    ///         source was retired or its terms changed since. Reverts if any passage was recorded for that
+    ///         answer in the meantime. Accepting an escalated claim credits the fee back to the escalator.
     function acceptClaim(uint256 claimId) external returns (uint128 amount) {
         Claim storage c = _claim(claimId);
         if (msg.sender != c.payer) revert NotClaimPayer();
-        if (c.status != ClaimStatus.Open) revert BadStatus();
+        ClaimStatus was = c.status;
+        if (was != ClaimStatus.Open && was != ClaimStatus.Escalated) revert BadStatus();
         mapping(uint32 => bool) storage seen = _cited[c.payer][c.answerId][c.sourceId];
         uint32[] memory indexes = c.indexes;
         for (uint256 i = 0; i < indexes.length; i++) {
             if (seen[indexes[i]]) revert AlreadyCited(indexes[i]);
             seen[indexes[i]] = true;
         }
-        amount = uint128(indexes.length) * uint128(c.price);
-        Tab storage t = _tabs[c.payer][c.sourceId];
-        t.due += amount;
-        t.citations += uint64(indexes.length);
-        _closeClaim(c, ClaimStatus.Accepted);
-        emit CitationsRecorded(c.answerId, c.payer, c.sourceId, c.version, uint32(indexes.length), amount, indexes);
+        amount = _charge(c, indexes, uint32(indexes.length), c.price);
+        if (was == ClaimStatus.Escalated) _credit[c.escalator] += escalationFee;
+        _setStatus(c, ClaimStatus.Accepted);
+        delete _openClaim[claimKey(c.payer, c.answerId, c.sourceId)];
         emit ClaimAccepted(claimId, c.sourceId, c.payer, c.answerId, uint32(indexes.length), amount);
     }
 
+    /// @notice The named payer refutes an open claim, with a reason of at most 280 bytes. The triple is
+    ///         closed for new claims; the claimant may escalate within ESCALATION_WINDOW.
     function refuteClaim(uint256 claimId, string calldata reason) external {
         Claim storage c = _claim(claimId);
         if (msg.sender != c.payer) revert NotClaimPayer();
         if (c.status != ClaimStatus.Open) revert BadStatus();
-        _closeClaim(c, ClaimStatus.Refuted);
+        if (bytes(reason).length > MAX_REASON_BYTES) revert BadInput();
+        c.refutedAt = uint64(block.timestamp);
+        _setStatus(c, ClaimStatus.Refuted);
+        bytes32 key = claimKey(c.payer, c.answerId, c.sourceId);
+        delete _openClaim[key];
+        claimClosed[key] = true;
         emit ClaimRefuted(claimId, c.sourceId, c.payer, reason);
     }
 
-    /// @notice The claimant, or the source's current owner or payTo, takes a claim back.
+    /// @notice The claimant, or the source's current owner or payTo, takes an open claim back. The triple
+    ///         stays open for a new claim.
     function withdrawClaim(uint256 claimId) external {
         Claim storage c = _claim(claimId);
-        Source storage s = _sources[c.sourceId];
-        if (msg.sender != c.claimant && msg.sender != s.owner && msg.sender != s.payTo) revert NotClaimant();
+        if (!_isClaimSide(c, msg.sender)) revert NotClaimant();
         if (c.status != ClaimStatus.Open) revert BadStatus();
-        _closeClaim(c, ClaimStatus.Withdrawn);
+        _setStatus(c, ClaimStatus.Withdrawn);
+        delete _openClaim[claimKey(c.payer, c.answerId, c.sourceId)];
         emit ClaimWithdrawn(claimId, c.sourceId, msg.sender);
     }
 
-    function _closeClaim(Claim storage c, ClaimStatus status) private {
+    /// @notice The claimant (or the source's current owner or payTo) asks the arbiter to rule, paying
+    ///         exactly `escalationFee`: a refuted claim within ESCALATION_WINDOW of the refutation, or an
+    ///         open claim the payer has not answered for ESCALATION_WINDOW since it was filed.
+    function escalateClaim(uint256 claimId) external payable {
+        if (arbiter == address(0)) revert NoArbiter();
+        if (msg.value != escalationFee) revert BadFee();
+        Claim storage c = _claim(claimId);
+        if (!_isClaimSide(c, msg.sender)) revert NotClaimant();
+        if (c.status == ClaimStatus.Refuted) {
+            if (block.timestamp > uint256(c.refutedAt) + ESCALATION_WINDOW) revert TooLate();
+        } else if (c.status == ClaimStatus.Open) {
+            if (block.timestamp < uint256(c.filedAt) + ESCALATION_WINDOW) revert TooEarly();
+        } else {
+            revert BadStatus();
+        }
+        c.escalator = msg.sender;
+        c.escalatedAt = uint64(block.timestamp);
+        _setStatus(c, ClaimStatus.Escalated);
+        bytes32 key = claimKey(c.payer, c.answerId, c.sourceId);
+        _openClaim[key] = claimId + 1;
+        claimClosed[key] = true;
+        emit ClaimEscalated(claimId, c.sourceId, msg.sender, msg.value);
+    }
+
+    /// @notice The arbiter rules an escalated claim, no earlier than `rulingDelay` after escalation and
+    ///         before RULING_DEADLINE. `indexes` is a strictly ascending subset of the claim's; `price` at
+    ///         most the claim's stored price. Each upheld index the payer has not recorded for that answer in
+    ///         the meantime is recorded and charged at `price`.
+    ///         None upheld: Dismissed, the fee goes to the payer. Some charged: Upheld. Upheld but all
+    ///         recorded meanwhile: Mooted. In both the fee goes back to the escalator.
+    function ruleClaim(uint256 claimId, uint32[] calldata indexes, uint64 price, bytes32 rulingHash, string calldata reason) external {
+        if (msg.sender != arbiter || arbiter == address(0)) revert NotArbiter();
+        Claim storage c = _claim(claimId);
+        if (c.status != ClaimStatus.Escalated) revert BadStatus();
+        if (block.timestamp < uint256(c.escalatedAt) + rulingDelay) revert TooEarly();
+        if (block.timestamp >= uint256(c.escalatedAt) + RULING_DEADLINE) revert TooLate();
+        if (price > c.price || bytes(reason).length > MAX_REASON_BYTES) revert BadInput();
+        uint32[] memory charged = _upheld(c, indexes);
+        ClaimStatus outcome;
+        uint128 amount;
+        if (indexes.length == 0) {
+            outcome = ClaimStatus.Dismissed;
+            _credit[c.payer] += escalationFee;
+        } else {
+            outcome = charged.length == 0 ? ClaimStatus.Mooted : ClaimStatus.Upheld;
+            _credit[c.escalator] += escalationFee;
+            if (charged.length != 0) amount = _charge(c, charged, uint32(charged.length), price);
+        }
+        c.ruledAt = uint64(block.timestamp);
+        c.rulingHash = rulingHash;
+        _setStatus(c, outcome);
+        delete _openClaim[claimKey(c.payer, c.answerId, c.sourceId)];
+        emit ClaimRuled(claimId, c.sourceId, c.payer, uint8(outcome), indexes, uint32(charged.length), price, amount, rulingHash, reason);
+    }
+
+    /// Checks that `indexes` is a strictly ascending subset of the claim's, marks the ones not yet cited
+    /// for (payer, answer, source) and returns them.
+    function _upheld(Claim storage c, uint32[] calldata indexes) private returns (uint32[] memory charged) {
+        uint32[] storage all = c.indexes;
+        mapping(uint32 => bool) storage seen = _cited[c.payer][c.answerId][c.sourceId];
+        charged = new uint32[](indexes.length);
+        uint256 n;
+        uint256 j;
+        for (uint256 i = 0; i < indexes.length; i++) {
+            uint32 idx = indexes[i];
+            if (i > 0 && idx <= indexes[i - 1]) revert BadInput();
+            while (j < all.length && all[j] < idx) j++;
+            if (j == all.length || all[j] != idx) revert BadInput(); // not one of the claimed indexes
+            if (!seen[idx]) {
+                seen[idx] = true;
+                charged[n++] = idx;
+            }
+        }
+        assembly {
+            mstore(charged, n)
+        }
+    }
+
+    /// @notice Anyone may close an escalation the arbiter did not rule within RULING_DEADLINE; the fee is
+    ///         credited back to the escalator. Final.
+    function expireEscalation(uint256 claimId) external {
+        Claim storage c = _claim(claimId);
+        if (c.status != ClaimStatus.Escalated) revert BadStatus();
+        if (block.timestamp < uint256(c.escalatedAt) + RULING_DEADLINE) revert TooEarly();
+        _credit[c.escalator] += escalationFee;
+        _setStatus(c, ClaimStatus.Expired);
+        delete _openClaim[claimKey(c.payer, c.answerId, c.sourceId)];
+        emit ClaimExpired(claimId, c.sourceId);
+    }
+
+    /// @notice Pays out what escalations credited to the caller.
+    function withdrawCredit() external {
+        uint256 amount = _credit[msg.sender];
+        if (amount == 0) revert NoCredit();
+        _credit[msg.sender] = 0;
+        (bool ok,) = payable(msg.sender).call{value: amount}("");
+        if (!ok) revert CreditTransferFailed();
+        emit CreditWithdrawn(msg.sender, amount);
+    }
+
+    function creditOf(address who) external view returns (uint256) {
+        return _credit[who];
+    }
+
+    /// Adds `count` citations at `price` to the payer's tab for the claim's source and emits CitationsRecorded.
+    function _charge(Claim storage c, uint32[] memory indexes, uint32 count, uint64 price) private returns (uint128 amount) {
+        amount = uint128(count) * uint128(price);
+        Tab storage t = _tabs[c.payer][c.sourceId];
+        t.due += amount;
+        t.citations += count;
+        emit CitationsRecorded(c.answerId, c.payer, c.sourceId, c.version, count, amount, indexes);
+    }
+
+    function _isClaimSide(Claim storage c, address who) private view returns (bool) {
+        Source storage s = _sources[c.sourceId];
+        return who == c.claimant || who == s.owner || who == s.payTo;
+    }
+
+    function _setStatus(Claim storage c, ClaimStatus status) private {
         c.status = status;
         c.decidedAt = uint64(block.timestamp);
-        delete _openClaim[claimKey(c.payer, c.answerId, c.sourceId)];
     }
 
     function _claim(uint256 claimId) private view returns (Claim storage) {
@@ -605,7 +838,7 @@ contract FootnoteLedger {
         return keccak256(abi.encode(payer, answerId, sourceId));
     }
 
-    /// @notice The open claim for (payer, answer, source), if any.
+    /// @notice The open or escalated claim for (payer, answer, source), if any.
     function openClaimOf(address payer, bytes32 answerId, bytes32 sourceId) external view returns (bool open, uint256 claimId) {
         uint256 v = _openClaim[claimKey(payer, answerId, sourceId)];
         return (v != 0, v == 0 ? 0 : v - 1);
@@ -625,6 +858,11 @@ contract FootnoteLedger {
 
     function isCited(address payer, bytes32 answerId, bytes32 sourceId, uint32 index) external view returns (bool) {
         return _cited[payer][answerId][sourceId][index];
+    }
+
+    /// @notice The content root `sourceId` had at `version` (zero for a version that never existed).
+    function versionRoot(bytes32 sourceId, uint32 version) external view returns (bytes32) {
+        return _versionRoots[sourceId][version];
     }
 
     function getSource(bytes32 sourceId) external view returns (Source memory) {

@@ -1,0 +1,14 @@
+{
+  "chainId": 133,
+  "deployer": "0x826a8a1B7613EC746d70eD3A5442F39Ff20B5f81",
+  "FootnoteLedger": {
+    "address": "0x9576dedf65df365e6f905913c57d9f3e7f482125",
+    "tx": "0xef28bdd8bd1c9b4c404a4c34d0f13d05d4a40c3213dd28f750503733ce104318",
+    "block": 36606751,
+    "version": 3,
+    "minBond": "100000000000000",
+    "arbiter": "0xfb29E51843609E0978e88049Ba336C7329db2675",
+    "escalationFee": "50000000000000",
+    "rulingDelay": "120"
+  }
+}

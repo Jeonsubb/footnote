@@ -5,6 +5,8 @@
  * and confirms a reported payment on-chain only after checking it with the HSP gateway.
  */
 import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -13,11 +15,13 @@ import { getAddress, isAddress, verifyMessage, type Hex } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
 import { accountFromEnv } from "../chain/client.ts";
 import { chainReader, transferIn } from "../chain/readers.ts";
-import { batchCount, batchLeaf, confirmPayment, fileClaim, getBatch, getSettlement, getSource, isCited, openClaimOf, paymentIdHash, readLeaf, readsRecords, rejectPayment, tabOf, trustedPayees, type BatchOnChain } from "../chain/ledger.ts";
+import { batchCount, batchLeaf, claimClosed, confirmPayment, escalateClaim, fileClaim, getBatch, getClaim, getSettlement, getSource, isCited, openClaimOf, paymentIdHash, readLeaf, readsRecords, rejectPayment, tabOf, trainingRecords, trustedPayees, type BatchOnChain } from "../chain/ledger.ts";
+import { evidenceBytes, evidenceHashOf, judgeIndex, EVIDENCE_KIND, type ClaimEvidence, type EvidenceReceipt } from "../arbiter/evidence.ts";
+import { bareOrigin, ownershipDoc, OWNERSHIP_PATH } from "../shared/ownership.ts";
 import { buildCartMandate, HspClient, type ChainToken } from "../hsp/client.ts";
-import { envOpt, PUBLISHERS, settings, type PublisherConfig } from "../shared/config.ts";
+import { envOpt, paths, PUBLISHERS, settings, type PublisherConfig } from "../shared/config.ts";
 import { answerIdOf, answerSignedBy } from "../shared/answer-id.ts";
-import { passageHash, usesRow } from "../shared/content.ts";
+import { quoteMatches, usesRow } from "../shared/content.ts";
 import { buildTree, leafOf, verifyProof } from "../shared/merkle.ts";
 import { findParaphrases } from "../shared/paraphrase.ts";
 import { fetchSmallJson } from "../shared/safefetch.ts";
@@ -63,6 +67,10 @@ interface StoredReceipt {
   known?: boolean; // the signer has a tab with this source on the ledger
   readPrice?: string; // price per passage read signed into the receipt (decimal units)
   billed?: string; // root of the verified reads record that covers this receipt
+  /** What the passages were taken for (design 005, B): 0 or absent = read to answer, 1 = ingest for training. */
+  usage?: 0 | 1;
+  trainPrice?: string; // price per passage ingested signed into a usage-1 receipt (decimal units)
+  trained?: string; // root of the verified training record that covers this receipt
 }
 
 /** A batch of this source as the publisher checked it (design 004, review change 2). */
@@ -88,12 +96,41 @@ const RECEIPT_FUTURE_S = 30; // how far ahead of this server's clock
 const MAX_AUDIT_TEXT = 20_000; // characters of answer text an audit will compare
 const MAX_AUDIT_LOOKUPS = 64; // reproduced passages looked up on the ledger per audit
 const MAX_UNPAID_PER_PAYER = 2000; // receipts owed a read fee kept per payer until a reads record covers them
+const MAX_TRAIN_PASSAGES_PER_PAYER_PER_DAY = 2000; // ingest for training has its own daily allowance (design 005, review decision 12)
+const MAX_TRAINING_RECEIPTS = 10_000; // usage-1 receipts kept until a training record covers them, all payers together
+const MAX_CLAIM_INDEXES = 16;
+/** Where this agent is reached from outside (the URL registered on the ledger without /pub/<slug>). */
+const publicBase = () => (envOpt("PUBLISHER_PUBLIC_URL") ?? settings.publisherBase()).replace(/\/$/, "");
 const MAX_BATCH_ENTRIES = 1000; // entries a batch file may have to be checked
 const BATCH_SCAN = 200; // most recent batches looked at
 /** Hosts a batch or reads list may be fetched from although they resolve to a private address (tests, a local payer). */
 const fetchAllow = () => (envOpt("PUBLISHER_FETCH_ALLOW_HOSTS") ?? "").split(",").map((h) => h.trim()).filter(Boolean);
 /** How old an answer must be before a claim is filed: its citations may still be queued for the payer's next batch. */
 const claimMinAgeMs = () => Number(envOpt("PUBLISHER_CLAIM_MIN_AGE_S") ?? "4200") * 1000;
+
+/**
+ * What of the stored receipts is kept (newest first), in place of the list:
+ *  - read receipts owed a read fee, for payers that owe this source something, until a reads record covers them
+ *    (30 days, at most MAX_UNPAID_PER_PAYER per payer; code review H5);
+ *  - training receipts until a training record covers them, for any payer (a trainer may owe nothing yet),
+ *    at most MAX_TRAINING_RECEIPTS in all (design 005, review decision 12);
+ *  - everything else under the usual caps, never dropping a receipt that could still be replayed.
+ */
+export function keepReceipts<T extends { payer: Hex; issuedAt: number; servedAt: string; known?: boolean; usage?: 0 | 1; readPrice?: string; billed?: string; trained?: string }>(list: T[], now = Date.now()): T[] {
+  const keepUntil = now - 30 * 24 * 3600_000;
+  const perPayer = new Map<Hex, number>();
+  const unpaidReads = list.filter((r) => {
+    if ((r.usage ?? 0) !== 0 || !r.readPrice || r.billed || !r.known || Date.parse(r.servedAt) <= keepUntil) return false;
+    const n = (perPayer.get(r.payer) ?? 0) + 1;
+    perPayer.set(r.payer, n);
+    return n <= MAX_UNPAID_PER_PAYER;
+  });
+  const untrained = list.filter((r) => r.usage === 1 && !r.trained).slice(0, MAX_TRAINING_RECEIPTS);
+  const kept = new Set<T>([...unpaidReads, ...untrained]);
+  const rest = list.filter((r) => !kept.has(r));
+  evictReceipts(rest, { total: MAX_STORED_RECEIPTS, perPayer: MAX_RECEIPTS_PER_PAYER, replayableSince: Math.floor(now / 1000) - RECEIPT_WINDOW_S - RECEIPT_FUTURE_S });
+  return [...kept, ...rest].sort((a, b) => b.issuedAt - a.issuedAt);
+}
 
 interface Decision {
   outcome: "confirmed" | "rejected" | "pending";
@@ -109,8 +146,9 @@ class Publisher {
   readonly invoices: JsonStore<{ list: Invoice[] }>;
   readonly lastInvoiceRequest = new Map<Hex, number>();
   readonly receipts: JsonStore<{ list: StoredReceipt[] }>;
-  private registeredRoot: { at: number; root: Hex | undefined; readPrice: bigint } | undefined;
+  private registeredRoot: { at: number; root: Hex | undefined; readPrice: bigint; trainPrice: bigint; version: number } | undefined;
   readonly batchChecks: JsonStore<{ list: BatchCheck[] }>;
+  readonly claimsFiled: JsonStore<{ list: { claimId: number; answerId: Hex; payer: Hex; indexes: number[]; evidenceUri: string; evidenceHash: Hex; tx: Hex; filedAt: string }[] }>;
   private readonly knownPayers = new Map<Hex, { at: number; known: boolean }>();
   private readonly df = new Map<string, number>();
   private readonly passageTokens: string[][];
@@ -122,28 +160,51 @@ class Publisher {
     this.invoices = new JsonStore(`invoices-${cfg.slug}.json`, { list: [] });
     this.receipts = new JsonStore(`receipts-${cfg.slug}.json`, { list: [] }, true);
     this.batchChecks = new JsonStore(`batches-${cfg.slug}.json`, { list: [] }, true);
+    this.claimsFiled = new JsonStore(`claims-${cfg.slug}.json`, { list: [] });
     // a code block or a table row is found by its document's title too (search only; the passage text and hash are unchanged)
     this.passageTokens = this.corpus.passages.map((p) => tokens(p.kind === "data" || p.kind === "code" ? `${p.text} ${this.corpus.meta.docs[p.doc]?.title ?? ""}` : p.text));
     for (const toks of this.passageTokens) for (const t of new Set(toks)) this.df.set(t, (this.df.get(t) ?? 0) + 1);
   }
 
+  /** This source's licence (RSL 1.0). */
+  license(): string {
+    return licenseXml({ contentUrl: bareOrigin(this.corpus.meta.site, { allowHttp: envOpt("PUBLISHER_ALLOW_HTTP_SITE") === "1" }) ? `${bareOrigin(this.corpus.meta.site, { allowHttp: envOpt("PUBLISHER_ALLOW_HTTP_SITE") === "1" })}/` : this.corpus.meta.site, termsUrl: `${this.publicUrl()}/terms`, pricePerCitation: this.cfg.pricePerCitation, pricePerRead: this.cfg.pricePerRead, pricePerTrain: this.cfg.pricePerTrain, ledger: settings.ledger(), chainId: settings.chainId(), copyright: this.corpus.meta.name });
+  }
+
+  /** Public URL of this publisher's agent (what is registered on the ledger). */
+  publicUrl(): string {
+    return `${publicBase()}/pub/${this.cfg.slug}`;
+  }
+
   terms() {
+    const tp = this.cfg.pricePerTrain;
     return {
       slug: this.cfg.slug,
       name: this.cfg.name,
       note: this.corpus.meta.note,
-      site: this.corpus.meta.site,
+      // the bare https origin the writer controls, when source.json names one; open discovery checks <site>/.well-known/footnote.json
+      site: bareOrigin(this.corpus.meta.site, { allowHttp: envOpt("PUBLISHER_ALLOW_HTTP_SITE") === "1" }) ?? null,
+      siteAsGiven: this.corpus.meta.site,
+      licenseUrl: `${this.publicUrl()}/license.xml`,
       sourceId: this.corpus.sourceId,
       contentRoot: this.corpus.root,
       passageCount: this.corpus.passages.length,
       pricePerCitation: this.cfg.pricePerCitation,
       pricePerRead: this.cfg.pricePerRead,
+      pricePerTrain: tp,
+      training: tp > 0n ? "licensed: one charge per passage ingested against a signed training receipt (usage 1); this proves what was taken and paid for, not what a model learned" : "not licensed for training",
       kinds: kindsOf(this.corpus),
       currency: "USD (6 decimals), settled through HSP",
       payTo: this.account.address,
       ledger: settings.ledger(),
       chainId: settings.chainId(),
-      billing: this.cfg.pricePerRead > 0n ? "one charge per verified cited passage per answer, and one per passage read against a signed receipt" : "one charge per verified cited passage per answer; reading is free",
+      billing: [
+        "one charge per verified cited passage per answer",
+        this.cfg.pricePerRead > 0n ? "one per passage read against a signed receipt" : "reading is free",
+        tp > 0n ? "one per passage ingested for training against a signed training receipt" : undefined,
+      ]
+        .filter(Boolean)
+        .join("; "),
     };
   }
 
@@ -187,10 +248,10 @@ class Publisher {
   }
 
   /** Root and read price registered on the ledger, re-read at most every PUBLISHER_ROOT_CACHE_S seconds unless `force`. */
-  private async registered(force = false): Promise<{ root: Hex | undefined; readPrice: bigint }> {
+  private async registered(force = false): Promise<{ root: Hex | undefined; readPrice: bigint; trainPrice: bigint; version: number }> {
     if (force || !this.registeredRoot || Date.now() - this.registeredRoot.at > Number(envOpt("PUBLISHER_ROOT_CACHE_S") ?? "30") * 1000) {
       const src = await getSource(this.corpus.sourceId);
-      this.registeredRoot = { at: Date.now(), root: src?.contentRoot, readPrice: src?.pricePerRead ?? 0n };
+      this.registeredRoot = { at: Date.now(), root: src?.contentRoot, readPrice: src?.pricePerRead ?? 0n, trainPrice: src?.pricePerTrain ?? 0n, version: src?.version ?? 0 };
     }
     return this.registeredRoot;
   }
@@ -214,51 +275,54 @@ class Publisher {
     if (typeof payer !== "string" || !isAddress(payer)) throw new HttpError(400, "payer must be an address");
     if (!Array.isArray(indexes) || indexes.length === 0 || indexes.length > MAX_INDEXES_PER_RECEIPT || !indexes.every((i) => Number.isInteger(i) && i >= 0 && i < this.corpus.passages.length)) throw new HttpError(400, `indexes must be 1 to ${MAX_INDEXES_PER_RECEIPT} passage numbers between 0 and ${this.corpus.passages.length - 1}`);
     if (!Number.isInteger(issuedAt) || typeof signature !== "string" || !isBytes32(nonce)) throw new HttpError(400, "issuedAt, nonce (32 bytes) and signature are required");
+    // what the passages are taken for (design 005, B): 0 read to answer (the default), 1 ingest for training
+    const usage = body.usage === undefined ? 0 : body.usage;
+    if (usage !== 0 && usage !== 1) throw new HttpError(400, "usage must be 0 (read to answer) or 1 (ingest for training)");
     const now = Math.floor(Date.now() / 1000);
     const at = issuedAt as number;
     if (at > now + RECEIPT_FUTURE_S || at < now - RECEIPT_WINDOW_S) throw new HttpError(401, `issuedAt must be within the last ${RECEIPT_WINDOW_S} seconds of this server's clock (server time ${now})`);
-    // the read price signed into the receipt must be the one registered on the ledger (design 004, review change 5)
-    const readPrice = (await this.registered()).readPrice;
-    const fields = { chainId: settings.chainId(), ledger: settings.ledger(), sourceId: this.corpus.sourceId, contentRoot: this.corpus.root, payer: getAddress(payer), indexes: normalizeIndexes(indexes as number[]), issuedAt: at, nonce, readPrice };
-    if (!(await verifyReceipt(fields, signature as Hex)) && !(await verifyReceipt({ ...fields, readPrice: (await this.registered(true)).readPrice }, signature as Hex))) throw new HttpError(401, "receipt is not signed by the payer for these passages, this content version and the registered read price");
-    fields.readPrice = this.registeredRoot!.readPrice;
+    // the price signed into the receipt must be the one registered on the ledger for that usage (design 004 review change 5, design 005 B)
+    const priceOf = (r: { readPrice: bigint; trainPrice: bigint }) => (usage === 1 ? r.trainPrice : r.readPrice);
+    let price = priceOf(await this.registered());
+    if (usage === 1 && price === 0n) price = priceOf(await this.registered(true));
+    if (usage === 1 && price === 0n) throw new HttpError(403, "this source is not licensed for training");
+    const fields = { chainId: settings.chainId(), ledger: settings.ledger(), sourceId: this.corpus.sourceId, contentRoot: this.corpus.root, payer: getAddress(payer), indexes: normalizeIndexes(indexes as number[]), issuedAt: at, nonce, usage: usage as 0 | 1, price };
+    if (!(await verifyReceipt(fields, signature as Hex))) {
+      fields.price = priceOf(await this.registered(true));
+      if (fields.price === 0n && usage === 1) throw new HttpError(403, "this source is not licensed for training");
+      if (!(await verifyReceipt(fields, signature as Hex))) throw new HttpError(401, `receipt is not signed by the payer for these passages, this content version, this usage and the registered ${usage === 1 ? "training" : "read"} price`);
+    }
     // the content may have been re-registered within the last minute: look again before refusing
     if ((await this.ledgerRoot()) !== this.corpus.root && (await this.ledgerRoot(true)) !== this.corpus.root) throw new HttpError(409, "this agent's content is not the version registered on the ledger");
     const known = await this.payerKnown(fields.payer);
     const digest = receiptDigest(fields);
     // from here to the write nothing is awaited, so two copies of one receipt cannot both pass
     const stored = this.receipts.get().list;
+    const usageOf = (r: StoredReceipt) => r.usage ?? 0;
     if (stored.some((r) => r.digest === digest)) throw new HttpError(409, "receipt already used");
-    if (stored.length >= 2 * MAX_STORED_RECEIPTS) throw new HttpError(429, "too many receipts are being stored right now, please retry in a few minutes");
+    const sameUsage = stored.filter((r) => usageOf(r) === usage);
+    if (usage === 0 && sameUsage.length >= 2 * MAX_STORED_RECEIPTS) throw new HttpError(429, "too many receipts are being stored right now, please retry in a few minutes");
+    if (usage === 1 && sameUsage.filter((r) => !r.trained).length >= MAX_TRAINING_RECEIPTS) throw new HttpError(429, "too many training receipts are waiting for a training record; the trainer has to record what it took first");
+    // separate daily allowances, so ingesting a corpus does not stop a payer from answering questions
     const dayAgo = Date.now() - 24 * 3600_000;
-    const servedToday = stored.filter((r) => r.payer === fields.payer && Date.parse(r.servedAt) > dayAgo).reduce((n, r) => n + r.indexes.length, 0);
-    if (servedToday + fields.indexes.length > MAX_PASSAGES_PER_PAYER_PER_DAY) throw new HttpError(429, "daily passage limit for this payer reached");
+    const servedToday = sameUsage.filter((r) => r.payer === fields.payer && Date.parse(r.servedAt) > dayAgo).reduce((n, r) => n + r.indexes.length, 0);
+    const daily = usage === 1 ? MAX_TRAIN_PASSAGES_PER_PAYER_PER_DAY : MAX_PASSAGES_PER_PAYER_PER_DAY;
+    if (servedToday + fields.indexes.length > daily) throw new HttpError(429, `daily ${usage === 1 ? "training" : "passage"} limit for this payer reached`);
 
     const passages = fields.indexes.map((i) => this.corpus.passages[i]!);
+    const priced = fields.price > 0n ? (usage === 1 ? { trainPrice: fields.price.toString() } : { readPrice: fields.price.toString() }) : {};
     this.receipts.update((s) => {
       if (known) for (const r of s.list) if (r.payer === fields.payer) r.known = true;
-      s.list.unshift({ digest, payer: fields.payer, contentRoot: fields.contentRoot, indexes: fields.indexes, textHashes: passages.map((p) => p.textHash), issuedAt: fields.issuedAt, nonce, sourceId: fields.sourceId, chainId: fields.chainId, ledger: fields.ledger, signature: signature as Hex, servedAt: new Date().toISOString(), known, ...(fields.readPrice > 0n ? { readPrice: fields.readPrice.toString() } : {}) });
-      // a receipt that is owed a read fee is kept until a verified reads record covers it, or for 30 days
-      // only for payers that owe this source something (a throwaway key does not), and at most MAX_UNPAID_PER_PAYER each (code review H5)
-      const keepUntil = Date.now() - 30 * 24 * 3600_000;
-      const perPayer = new Map<Hex, number>();
-      const unpaid = s.list.filter((r) => {
-        if (!r.readPrice || r.billed || !r.known || Date.parse(r.servedAt) <= keepUntil) return false;
-        const n = (perPayer.get(r.payer) ?? 0) + 1;
-        perPayer.set(r.payer, n);
-        return n <= MAX_UNPAID_PER_PAYER;
-      });
-      const rest = s.list.filter((r) => !unpaid.includes(r));
-      evictReceipts(rest, { total: MAX_STORED_RECEIPTS, perPayer: MAX_RECEIPTS_PER_PAYER, replayableSince: Math.floor(Date.now() / 1000) - RECEIPT_WINDOW_S - RECEIPT_FUTURE_S });
-      s.list = [...unpaid, ...rest].sort((a, b) => b.issuedAt - a.issuedAt);
+      s.list.unshift({ digest, payer: fields.payer, contentRoot: fields.contentRoot, indexes: fields.indexes, textHashes: passages.map((p) => p.textHash), issuedAt: fields.issuedAt, nonce, sourceId: fields.sourceId, chainId: fields.chainId, ledger: fields.ledger, signature: signature as Hex, servedAt: new Date().toISOString(), known, usage: fields.usage, ...priced });
+      s.list = keepReceipts(s.list);
     });
-    return { passages: passages.map((p) => ({ sourceId: this.corpus.sourceId, index: p.index, doc: p.doc, url: p.url, text: p.text, textHash: p.textHash, kind: p.kind ?? "text", ...(p.loc ? { loc: p.loc } : {}), proof: proofOf(this.corpus, p.index) })) };
+    return { usage: fields.usage, passages: passages.map((p) => ({ sourceId: this.corpus.sourceId, index: p.index, doc: p.doc, url: p.url, text: p.text, textHash: p.textHash, kind: p.kind ?? "text", ...(p.loc ? { loc: p.loc } : {}), proof: proofOf(this.corpus, p.index) })) };
   }
 
   /** A payer's receipts, newest first, each with everything that was signed. A signature is shown only once it is too old to be replayed. */
   receiptsOf(payer: Hex) {
     const cutoff = Math.floor(Date.now() / 1000) - RECEIPT_WINDOW_S;
-    return this.receipts.get().list.filter((r) => r.payer === payer).slice(0, 100).map((r) => ({ digest: r.digest, payer: r.payer, sourceId: r.sourceId, contentRoot: r.contentRoot, chainId: r.chainId, ledger: r.ledger, indexes: r.indexes, issuedAt: r.issuedAt, nonce: r.nonce, servedAt: r.servedAt, ...(r.issuedAt < cutoff ? { signature: r.signature } : {}) }));
+    return this.receipts.get().list.filter((r) => r.payer === payer).slice(0, 100).map((r) => ({ digest: r.digest, payer: r.payer, sourceId: r.sourceId, contentRoot: r.contentRoot, chainId: r.chainId, ledger: r.ledger, indexes: r.indexes, issuedAt: r.issuedAt, nonce: r.nonce, usage: r.usage ?? 0, price: (r.usage === 1 ? r.trainPrice : r.readPrice) ?? "0", servedAt: r.servedAt, ...(r.issuedAt < cutoff ? { signature: r.signature } : {}) }));
   }
 
   /** The token this publisher invoices in: the configured one on the real gateway, the test token on the simulator. */
@@ -297,7 +361,8 @@ class Publisher {
     const paymentRequestId = `FN-${this.cfg.slug}-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
     const expiresAt = new Date(Date.now() + 2 * 3600_000);
     const price = this.cfg.pricePerCitation;
-    const label = `Verified citations${this.cfg.pricePerRead > 0n ? " and reads" : ""} of ${this.cfg.name}`.slice(0, 120);
+    const parts = ["Verified citations", ...(this.cfg.pricePerRead > 0n ? ["reads"] : []), ...(this.cfg.pricePerTrain > 0n ? ["training ingest"] : [])];
+    const label = `${parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : parts[0]} of ${this.cfg.name}`.slice(0, 120);
     const order = await this.hsp.createOrder({
       merchantName: settings.merchantName(),
       payTo,
@@ -415,7 +480,7 @@ class Publisher {
    * With `claim`, unrecorded passages that are in none of the payer's verified batches are claimed on
    * the ledger (one open claim per payer, answer and source). A paraphrase finding is reported, never claimed.
    */
-  async audit(input: { answer: { question: string; sentences: { text: string; cites: { pid: string; quote: string }[] }[]; createdAt: string; payer: Hex; signature: Hex }; batches?: number[]; claim?: boolean }) {
+  async audit(input: { answer: { question: string; sentences: { text: string; cites: { pid: string; quote: string; sourceId?: string; index?: number }[] }[]; createdAt: string; payer: Hex; signature: Hex }; batches?: number[]; claim?: boolean; citations?: { sentence: number; sourceId: Hex; index: number }[] }) {
     const a = input.answer;
     const sentences = a.sentences.slice(0, 300).map((s) => s.text);
     const text = canonical(sentences.join(" "));
@@ -446,7 +511,8 @@ class Publisher {
       throw new HttpError(503, "the ledger could not be read; try again");
     }
     const isRecorded = (p: { index: number }) => onChain.get(p.index) === true || inBatch.has(p.index);
-    const mine = this.receipts.get().list.filter((r) => r.payer === payer);
+    // receipts taken to answer questions only: a training receipt is never evidence about an answer (design 005, review decision 14)
+    const mine = this.receipts.get().list.filter((r) => r.payer === payer && (r.usage ?? 0) === 0);
     /** The earliest receipt of this payer that covers a passage text. */
     const evidence = (hash: Hex) => {
       const own = mine.filter((r) => r.textHashes.includes(hash)).sort((x, y) => x.issuedAt - y.issuedAt)[0];
@@ -460,21 +526,15 @@ class Publisher {
     const pool = this.corpus.passages.filter((p) => signed.has(p.textHash.toLowerCase()) && !skip.has(p.index)).map((p) => ({ index: p.index, text: p.text, source: this.cfg.slug }));
     const para = pool.length ? await findParaphrases(sentences, pool, { max: 12 }).catch((e) => ({ finding: "publisher-side" as const, found: null, looked: 0, reason: (e as Error).message.slice(0, 80) })) : { finding: "publisher-side" as const, found: [], looked: 0 };
 
-    let claim: { claimId?: number; tx?: Hex; open?: number; reason?: string } | undefined;
+    let claim: { claimId?: number; tx?: Hex; open?: number; reason?: string; evidenceUri?: string; evidenceHash?: Hex; notFiled?: { index: number; reason: string }[] } | undefined;
     if (input.claim && unrecorded.length) {
-      const indexes = unrecorded.map((p) => p.index).filter((i) => !inBatch.has(i)).slice(0, 16);
       const open = await openClaimOf(payer, answerId, this.corpus.sourceId).catch(() => undefined);
+      const closed = await claimClosed(payer, answerId, this.corpus.sourceId).catch(() => false);
       if (open !== undefined) claim = { open, reason: "a claim for this answer is already open" };
-      else if (!indexes.length) claim = { reason: "every unrecorded passage is in a verified batch" };
+      else if (closed) claim = { reason: "a claim for this answer was refuted, ruled or expired; it cannot be filed again" };
+      else if (!unrecorded.some((p) => !inBatch.has(p.index))) claim = { reason: "every unrecorded passage is in a verified batch" };
       else if (Date.now() - Date.parse(a.createdAt) < claimMinAgeMs()) claim = { reason: "the answer is too recent: its citations may still be queued for the payer's next batch" };
-      else {
-        try {
-          const r = await fileClaim(this.account, { sourceId: this.corpus.sourceId, payer, answerId, indexes, evidenceUri: `${settings.publisherBase()}/pub/${this.cfg.slug}/terms`, payerSig: a.signature });
-          claim = { claimId: r.claimId, tx: r.hash };
-        } catch (e) {
-          claim = { reason: `the claim could not be filed: ${(e as Error).message.split("\n")[0]!.slice(0, 120)}` };
-        }
-      }
+      else claim = await this.fileReceiptBacked({ answer: a, answerId, payer, candidates: unrecorded.filter((p) => !inBatch.has(p.index)).map((p) => p.index), onChain, inBatch, citations: input.citations ?? [], receipts: mine });
     }
     return {
       basis: "ledger" as const,
@@ -492,6 +552,131 @@ class Publisher {
       paraphraseNote: para.found === null ? (para as { reason?: string }).reason : `publisher-side finding; ${para.looked} pairs looked at`,
       ...(claim ? { claim } : {}),
     };
+  }
+
+  /**
+   * Files a receipt-backed claim (design 005, review decision 1). The publisher applies to its own case the rule
+   * the arbiter will apply (src/arbiter/evidence.ts judgeIndex): only passages a usage-0 receipt of this payer
+   * names, for the content version the passage proves against, issued no later than 60 s after the answer; that
+   * the answer uses; that are not recorded; and whose carrying sentences do not all carry a recorded citation.
+   * The evidence (the answer as published with the payer's signature, the claimed passages with text and proofs,
+   * the covering receipts with everything signed) is written once, served at /pub/<slug>/claims/<answerId>.json,
+   * and its keccak256 goes on the ledger with the claim.
+   *
+   * Limits: only the current content version can be claimed (older passages are not kept with proofs); a sentence
+   * counts as paid for only through citations this agent can resolve: the answer's listed citations (`citations`,
+   * each checked on the ledger) and quotes of this source's own passages.
+   */
+  private async fileReceiptBacked(x: {
+    answer: { question: string; sentences: { text: string; cites: { pid: string; quote: string; sourceId?: string; index?: number }[] }[]; createdAt: string; payer: Hex; signature: Hex };
+    answerId: Hex;
+    payer: Hex;
+    candidates: number[];
+    onChain: Map<number, boolean>;
+    inBatch: Map<number, number>;
+    citations: { sentence: number; sourceId: Hex; index: number }[];
+    receipts: StoredReceipt[];
+  }) {
+    const me = this.corpus.sourceId.toLowerCase();
+    const recordedHere = async (index: number) => {
+      if (x.inBatch.has(index)) return true;
+      if (!x.onChain.has(index)) x.onChain.set(index, await isCited(x.payer, x.answerId, this.corpus.sourceId, index));
+      return x.onChain.get(index) === true;
+    };
+    // sentences that already carry a recorded citation: the answer's listed citations, and quotes of this source's passages
+    const paidSentences = new Set<number>();
+    for (const c of x.citations.slice(0, 40)) {
+      if (!Number.isInteger(c.sentence) || paidSentences.has(c.sentence)) continue;
+      const ok = c.sourceId.toLowerCase() === me ? await recordedHere(c.index) : await isCited(x.payer, x.answerId, c.sourceId, c.index).catch(() => false);
+      if (ok) paidSentences.add(c.sentence);
+    }
+    let lookups = 0;
+    for (const [i, s] of x.answer.sentences.entries()) {
+      if (paidSentences.has(i)) continue;
+      for (const q of s.cites) {
+        const hits = this.corpus.passages.filter((p) => quoteMatches(p.kind ?? "text", q.quote, p.text)).slice(0, 3);
+        for (const p of hits) {
+          if (lookups++ > 40) break;
+          if (await recordedHere(p.index)) paidSentences.add(i);
+        }
+      }
+    }
+    const registered = await this.registered(true);
+    if (registered.root?.toLowerCase() !== this.corpus.root.toLowerCase()) return { reason: "this agent's content is not the version registered on the ledger; claims are filed for the current version only" };
+    const toEvidenceReceipt = (r: StoredReceipt): EvidenceReceipt => ({
+      digest: r.digest,
+      fields: { chainId: r.chainId, ledger: r.ledger, sourceId: r.sourceId, contentRoot: r.contentRoot, payer: r.payer, indexes: r.indexes, issuedAt: r.issuedAt, nonce: r.nonce, usage: 0, price: r.readPrice ?? "0" },
+      signature: r.signature,
+    });
+    const candidates = [...new Set(x.candidates)].sort((p, q) => p - q);
+    const covering = x.receipts.filter((r) => r.indexes.some((i) => candidates.includes(i)));
+    const signed = new Map<string, boolean>();
+    for (const r of covering) {
+      const f = toEvidenceReceipt(r).fields;
+      signed.set(r.digest.toLowerCase(), await verifyReceipt({ ...f, price: BigInt(f.price) }, r.signature));
+    }
+    const draft: ClaimEvidence = {
+      kind: EVIDENCE_KIND,
+      chainId: settings.chainId(),
+      ledger: settings.ledger(),
+      sourceId: this.corpus.sourceId,
+      slug: this.cfg.slug,
+      filedAt: new Date().toISOString(),
+      answer: { question: x.answer.question, sentences: x.answer.sentences.map((s) => ({ text: s.text, cites: s.cites.map((c) => (c.sourceId !== undefined && c.index !== undefined ? { pid: c.pid, quote: c.quote, sourceId: c.sourceId, index: c.index } : { pid: c.pid, quote: c.quote })) })), createdAt: x.answer.createdAt, payer: getAddress(x.payer), signature: x.answer.signature },
+      // the citations the signed answer names (code review H1); the arbiter reads them from the answer, not from this list
+      answerCitations: x.answer.sentences.flatMap((s, i) => s.cites.flatMap((c) => (c.sourceId !== undefined && c.index !== undefined ? [{ sentence: i, sourceId: c.sourceId.toLowerCase() as Hex, index: c.index }] : []))).slice(0, 200),
+      passages: candidates.map((i) => {
+        const p = this.corpus.passages[i]!;
+        return { index: i, kind: p.kind ?? "text", text: p.text, textHash: p.textHash, proof: proofOf(this.corpus, i), contentRoot: this.corpus.root, version: registered.version };
+      }),
+      receipts: covering.map(toEvidenceReceipt),
+    };
+    const facts = { sourceRoots: [this.corpus.root], receiptSignedByPayer: (d: Hex) => signed.get(d.toLowerCase()) === true, recorded: (i: number) => x.onChain.get(i) === true || x.inBatch.has(i), paidSentences };
+    const judged = candidates.map((i) => judgeIndex(i, draft, facts));
+    const upheld = judged.filter((j) => j.upheld).map((j) => j.index).slice(0, MAX_CLAIM_INDEXES);
+    const notFiled = judged.filter((j) => !j.upheld).map((j) => ({ index: j.index, reason: j.reason }));
+    if (!upheld.length) return { reason: "no unrecorded passage meets the claim rule", notFiled };
+    // the evidence carries only what is claimed: those passages and the receipts that cover them
+    const evidence: ClaimEvidence = { ...draft, passages: draft.passages.filter((p) => upheld.includes(p.index)), receipts: draft.receipts.filter((r) => r.fields.indexes.some((i) => upheld.includes(i))) };
+    const bytes = evidenceBytes(evidence);
+    const evidenceHash = evidenceHashOf(bytes);
+    const file = this.evidenceFile(x.answerId);
+    mkdirSync(resolve(file, ".."), { recursive: true });
+    writeFileSync(file, bytes, { mode: 0o644 }); // published before the ledger points at it
+    const evidenceUri = `${this.publicUrl()}/claims/${x.answerId.toLowerCase()}.json`;
+    try {
+      const r = await fileClaim(this.account, { sourceId: this.corpus.sourceId, payer: x.payer, answerId: x.answerId, indexes: upheld, evidenceUri, evidenceHash, payerSig: x.answer.signature });
+      this.claimsFiled.update((s) => void s.list.unshift({ claimId: r.claimId, answerId: x.answerId.toLowerCase() as Hex, payer: x.payer, indexes: upheld, evidenceUri, evidenceHash, tx: r.hash, filedAt: evidence.filedAt }));
+      return { claimId: r.claimId, tx: r.hash, evidenceUri, evidenceHash, notFiled };
+    } catch (e) {
+      return { reason: `the claim could not be filed: ${(e as Error).message.split("\n")[0]!.slice(0, 120)}`, notFiled };
+    }
+  }
+
+  /** Where the evidence for a claim about an answer is kept (one claim per payer, answer and source can ever be decided). */
+  evidenceFile(answerId: Hex): string {
+    return resolve(paths.var, "claims", this.cfg.slug, `${answerId.toLowerCase()}.json`);
+  }
+
+  /** The exact evidence bytes for a claim, by claim id or answer id. */
+  evidence(ref: string): string | undefined {
+    let answerId = /^0x[0-9a-fA-F]{64}$/.test(ref) ? ref.toLowerCase() : undefined;
+    if (!answerId && /^\d{1,9}$/.test(ref)) answerId = this.claimsFiled.get().list.find((c) => c.claimId === Number(ref))?.answerId;
+    if (!answerId) return undefined;
+    const f = this.evidenceFile(answerId as Hex);
+    return existsSync(f) ? readFileSync(f, "utf8") : undefined;
+  }
+
+  /** Escalates a claim this publisher filed and the payer refuted (or left unanswered for 7 days), paying the ledger's fee. */
+  async escalate(claimId: number) {
+    const c = (await getClaim(claimId).catch(() => undefined)) as { sourceId: Hex; status: number } | undefined;
+    if (!c || c.sourceId.toLowerCase() !== this.corpus.sourceId.toLowerCase()) throw new HttpError(404, "no such claim for this source");
+    try {
+      const tx = await escalateClaim(this.account, claimId);
+      return { claimId, tx };
+    } catch (e) {
+      throw new HttpError(409, `the claim could not be escalated: ${(e as Error).message.split("\n")[0]!.slice(0, 160)}`);
+    }
   }
 
   /**
@@ -580,13 +765,15 @@ class Publisher {
   }
 
   /**
-   * Checks the reads records of this source against the receipts this agent served: every digest in the
-   * published list must be a receipt it served to that payer, with that many passages, and the list must
-   * give the root on the ledger. Covered receipts are marked billed. Reads it served that no record covers
-   * are reported as unbilled.
+   * Checks the reads records (usage 0) or the training records (usage 1) of this source against the receipts
+   * this agent served: every digest in the published list must be a receipt it served to that payer, for that
+   * usage, with no more passages than it named, and the list must give the root on the ledger. A training
+   * receipt in a reads record, or a read receipt in a training record, is flagged (design 005, review decision
+   * 12). Covered receipts are marked; receipts served for that usage that no record covers are reported.
    */
-  async checkReads() {
-    const records = await readsRecords(this.corpus.sourceId);
+  async checkUsageRecords(usage: 0 | 1) {
+    const what = usage === 1 ? "training" : "reads";
+    const records = usage === 1 ? await trainingRecords(this.corpus.sourceId) : await readsRecords(this.corpus.sourceId);
     const results = [];
     const counted = new Map<string, string>(); // receipt digest -> root of the first record that paid for it
     for (const r of records.slice(-20)) {
@@ -596,7 +783,7 @@ class Publisher {
         const body = (await fetchSmallJson(r.uri, { maxBytes: 512 * 1024, allowHosts: fetchAllow() })) as { receipts?: typeof digests };
         digests = Array.isArray(body.receipts) ? body.receipts.slice(0, 5000) : [];
       } catch (e) {
-        problems.push(`reads list could not be read: ${(e as Error).message.slice(0, 80)}`);
+        problems.push(`${what} list could not be read: ${(e as Error).message.slice(0, 80)}`);
       }
       const leaves = digests.flatMap((d) => (isBytes32(d.receiptDigest) && Number.isInteger(d.passages) ? [readLeaf(d.receiptDigest as Hex, d.passages!)] : []));
       if (!leaves.length || buildTree(leaves).root.toLowerCase() !== r.root.toLowerCase()) problems.push("the list does not give the root on the ledger");
@@ -604,21 +791,81 @@ class Publisher {
       if (total !== r.passages) problems.push(`the list counts ${total} passages, the ledger ${r.passages}`);
       const stored = this.receipts.get().list;
       for (const d of digests) {
-        const own = stored.find((x) => x.digest.toLowerCase() === String(d.receiptDigest).toLowerCase());
         const key = String(d.receiptDigest).toLowerCase();
+        const own = stored.find((x) => x.digest.toLowerCase() === key);
         if (counted.has(key) && counted.get(key) !== r.root) problems.push(`receipt ${key.slice(0, 10)} is paid for in two records`);
         counted.set(key, counted.get(key) ?? r.root);
         if (!own) problems.push(`receipt ${key.slice(0, 10)} is not one this agent served`);
+        else if ((own.usage ?? 0) !== usage) problems.push(`receipt ${own.digest.slice(0, 10)} is a ${(own.usage ?? 0) === 1 ? "training" : "read"} receipt, paid for in a ${what} record`);
         else if (own.payer.toLowerCase() !== r.payer.toLowerCase()) problems.push(`receipt ${own.digest.slice(0, 10)} was served to another payer`);
         else if (Number(d.passages) > own.indexes.length) problems.push(`receipt ${own.digest.slice(0, 10)} is paid for more passages than it named`);
         else if (Number(d.passages) < own.indexes.length) problems.push(`receipt ${own.digest.slice(0, 10)}: paid for ${d.passages} of the ${own.indexes.length} passages served (the payer says the rest did not arrive intact)`);
       }
-      if (!problems.length) this.receipts.update((s) => s.list.filter((x) => digests.some((d) => String(d.receiptDigest).toLowerCase() === x.digest.toLowerCase())).forEach((x) => void (x.billed = r.root)));
+      if (!problems.length)
+        this.receipts.update((s) =>
+          s.list.filter((x) => digests.some((d) => String(d.receiptDigest).toLowerCase() === x.digest.toLowerCase())).forEach((x) => void (usage === 1 ? (x.trained = r.root) : (x.billed = r.root))),
+        );
       results.push({ payer: r.payer, root: r.root, passages: r.passages, amount: r.amount, tx: r.txHash, ok: problems.length === 0, problems: problems.slice(0, 10) });
     }
-    const unbilled = this.receipts.get().list.filter((x) => x.readPrice && !x.billed && x.issuedAt < Math.floor(Date.now() / 1000) - 3600);
-    return { records: results, unbilledReceipts: unbilled.length, unbilledPassages: unbilled.reduce((n, x) => n + x.indexes.length, 0) };
+    const hour = Math.floor(Date.now() / 1000) - 3600;
+    const open = this.receipts.get().list.filter((x) => (x.usage ?? 0) === usage && (usage === 1 ? !x.trained : Boolean(x.readPrice) && !x.billed) && x.issuedAt < hour);
+    return usage === 1
+      ? { records: results, untrainedReceipts: open.length, untrainedPassages: open.reduce((n, x) => n + x.indexes.length, 0) }
+      : { records: results, unbilledReceipts: open.length, unbilledPassages: open.reduce((n, x) => n + x.indexes.length, 0) };
   }
+
+  /** Kept for callers of design 004. */
+  checkReads() {
+    return this.checkUsageRecords(0);
+  }
+
+}
+
+const xmlEscape = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+/** Token base units (6 decimals) as a USD amount for RSL's <amount currency="USD">. */
+const usdAmount = (units: bigint) => {
+  const s = (Number(units) / 1e6).toFixed(6).replace(/0+$/, "");
+  return s.endsWith(".") ? `${s}00` : s.split(".")[1]!.length < 2 ? `${s}0` : s;
+};
+
+/**
+ * This source's licence in the RSL 1.0 vocabulary (rslstandard.org/rsl, Recommendation of 2025-12-10), as read on
+ * 2026-12-05: an <rsl> document with one <content> for the source and one <license> per use.
+ *  - ai-input (retrieval-augmented answers) is permitted, paid per use: <payment type="use"> with the price per
+ *    cited passage. Reads, when priced, are a second <payment type="crawl"> in the same licence.
+ *  - ai-train is permitted with <payment type="training"> when the owner set a training price, otherwise prohibited.
+ *  - No License Server is run (no `server` attribute): <standard> points at this agent's terms, which describe the
+ *    Footnote flow (signed access receipts, verified citations, settlement on the ledger, payment through HSP), as
+ *    section 3.3.2 allows for platforms with their own licensing framework.
+ *  - <reporting type="provenance"> names the ledger, where every paid use is recorded.
+ * Crawlers find it from the terms (`licenseUrl`) and from the HTTP header `Link: <…/license.xml>; rel="license"`.
+ */
+export function licenseXml(x: { contentUrl: string; termsUrl: string; pricePerCitation: bigint; pricePerRead: bigint; pricePerTrain: bigint; ledger: Hex; chainId: number; copyright?: string }): string {
+  const terms = xmlEscape(x.termsUrl);
+  const lines = [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<rsl xmlns="https://rslstandard.org/rsl">`,
+    `  <content url="${xmlEscape(x.contentUrl)}">`,
+    `    <license>`,
+    `      <permits type="usage">ai-input</permits>`,
+    `      <payment type="use">`,
+    `        <standard>${terms}</standard>`,
+    `        <amount currency="USD">${usdAmount(x.pricePerCitation)}</amount>`,
+    `      </payment>`,
+    ...(x.pricePerRead > 0n ? [`      <payment type="crawl">`, `        <standard>${terms}</standard>`, `        <amount currency="USD">${usdAmount(x.pricePerRead)}</amount>`, `      </payment>`] : []),
+    `      <reporting type="provenance">${xmlEscape(`eip155:${x.chainId}:${x.ledger}`)}</reporting>`,
+    `    </license>`,
+    `    <license>`,
+    ...(x.pricePerTrain > 0n
+      ? [`      <permits type="usage">ai-train</permits>`, `      <payment type="training">`, `        <standard>${terms}</standard>`, `        <amount currency="USD">${usdAmount(x.pricePerTrain)}</amount>`, `      </payment>`]
+      : [`      <prohibits type="usage">ai-train</prohibits>`]),
+    `    </license>`,
+    ...(x.copyright ? [`    <copyright>${xmlEscape(x.copyright)}</copyright>`] : []),
+    `    <terms>${terms}</terms>`,
+    `  </content>`,
+    `</rsl>`,
+  ];
+  return `${lines.join("\n")}\n`;
 }
 
 /** The publisher operator's token (PUBLISHER_OPERATOR_TOKEN, or OPERATOR_TOKEN when both agents share a machine). */
@@ -631,7 +878,8 @@ function publisherOperator(header: string | undefined): boolean {
 }
 
 export function buildPublisherApp(): Hono {
-  const publishers = new Map(PUBLISHERS.map((cfg) => [cfg.slug, new Publisher(cfg)]));
+  // a publisher whose key is not configured on this machine is not run here (the open sample runs only where PUB7_KEY is set)
+  const publishers = new Map(PUBLISHERS.filter((cfg) => envOpt(cfg.keyEnv)).map((cfg) => [cfg.slug, new Publisher(cfg)]));
   const app = new Hono();
   app.use("*", cors());
   const json = (c: any, body: unknown, status = 200) => c.body(toJson(body), status, { "content-type": "application/json; charset=utf-8" });
@@ -652,8 +900,17 @@ export function buildPublisherApp(): Hono {
   const allow = (key: string, max: number, windowMs: number) => limiter.allow(key, max, windowMs);
 
   app.get("/pub", (c) => json(c, [...publishers.values()].map((p) => p.terms())));
-  app.get("/pub/:slug", (c) => json(c, get(c.req.param("slug")).terms()));
-  app.get("/pub/:slug/terms", (c) => json(c, get(c.req.param("slug")).terms()));
+  // the terms carry the licence link as RSL asks (an HTTP Link header with rel="license")
+  const terms = (c: any) => {
+    const p = get(c.req.param("slug"));
+    c.header("link", `<${p.publicUrl()}/license.xml>; rel="license"; type="application/rsl+xml"`);
+    return json(c, p.terms());
+  };
+  app.get("/pub/:slug", terms);
+  app.get("/pub/:slug/terms", terms);
+  app.get("/pub/:slug/license.xml", (c) => c.body(get(c.req.param("slug")).license(), 200, { "content-type": "application/rsl+xml; charset=utf-8", "cache-control": "max-age=300" }));
+  // proof of ownership for open discovery (design 005, D): served at the origin root; nginx maps a demo origin to this
+  app.get(OWNERSHIP_PATH, (c) => json(c, ownershipDoc([...publishers.values()].map((p) => ({ sourceId: p.corpus.sourceId, owner: p.account.address })))));
   app.get("/pub/:slug/search", (c) => {
     if (!allow(`search:${ip(c)}`, 240, 10 * 60_000)) throw new HttpError(429, "too many searches, please slow down");
     const q = (c.req.query("q") ?? "").slice(0, 500);
@@ -695,13 +952,17 @@ export function buildPublisherApp(): Hono {
   app.post("/pub/:slug/audit", async (c) => {
     // per publisher: one audit of an answer asks every publisher once, and they share this process
     if (!allow(`audit:${c.req.param("slug")}:${ip(c)}`, 30, 10 * 60_000)) throw new HttpError(429, "too many audits, please slow down");
-    const body = (await jsonObject(c)) as { answer?: unknown; batches?: unknown; claim?: unknown };
+    const body = (await jsonObject(c)) as { answer?: unknown; batches?: unknown; claim?: unknown; citations?: unknown };
     const p = get(c.req.param("slug"));
     // the answer as published: question, sentences with their citations, the time it was written, its payer and the payer's signature over its id
     const a = body.answer as { question?: unknown; sentences?: unknown; createdAt?: unknown; payer?: unknown; signature?: unknown } | null;
-    const okSentence = (s: unknown): s is { text: string; cites: { pid: string; quote: string }[] } => {
+    const okCite = (x: unknown) => {
+      const o = x as { pid?: unknown; quote?: unknown; sourceId?: unknown; index?: unknown } | null;
+      return !!o && typeof o.pid === "string" && typeof o.quote === "string" && (o.sourceId === undefined || isBytes32(o.sourceId)) && (o.index === undefined || (Number.isInteger(o.index) && (o.index as number) >= 0));
+    };
+    const okSentence = (s: unknown): s is { text: string; cites: { pid: string; quote: string; sourceId?: string; index?: number }[] } => {
       const o = s as { text?: unknown; cites?: unknown } | null;
-      return !!o && typeof o.text === "string" && o.text.length <= 4000 && Array.isArray(o.cites) && o.cites.length <= 20 && o.cites.every((x: unknown) => !!x && typeof (x as { pid?: unknown }).pid === "string" && typeof (x as { quote?: unknown }).quote === "string");
+      return !!o && typeof o.text === "string" && o.text.length <= 4000 && Array.isArray(o.cites) && o.cites.length <= 20 && o.cites.every(okCite);
     };
     if (!a || typeof a.question !== "string" || typeof a.createdAt !== "string" || !Array.isArray(a.sentences) || a.sentences.length === 0 || a.sentences.length > 60 || !a.sentences.every(okSentence) || typeof a.payer !== "string" || !isAddress(a.payer) || typeof a.signature !== "string")
       throw new HttpError(400, "answer must be { question, sentences: [{ text, cites: [{ pid, quote }] }], createdAt, payer, signature }");
@@ -709,7 +970,14 @@ export function buildPublisherApp(): Hono {
     // filing a claim is this publisher's own act and costs it gas: only its operator may ask for it (code review H4)
     const claim = body.claim === true && publisherOperator(c.req.header("x-operator-token"));
     if (body.claim === true && !claim) throw new HttpError(401, "filing a claim needs this publisher's operator token");
-    return json(c, await p.audit({ answer: { question: a.question, sentences: a.sentences, createdAt: a.createdAt, payer: getAddress(a.payer), signature: a.signature as Hex }, batches, claim }));
+    // the citations the answer's page lists (sentence, source, passage): each is checked on the ledger before it counts
+    const citations = (Array.isArray(body.citations) ? body.citations : []).slice(0, 200).flatMap((x: unknown) => {
+      const o = x as { sentence?: unknown; sourceId?: unknown; index?: unknown } | null;
+      return o && Number.isInteger(o.sentence) && isBytes32(o.sourceId) && Number.isInteger(o.index) && (o.index as number) >= 0 ? [{ sentence: o.sentence as number, sourceId: o.sourceId as Hex, index: o.index as number }] : [];
+    });
+    // only the fields the signed answer id covers are kept
+    const sentences = a.sentences.map((s) => ({ text: s.text, cites: s.cites.map((x) => (x.sourceId !== undefined && x.index !== undefined ? { pid: x.pid, quote: x.quote, sourceId: x.sourceId.toLowerCase(), index: x.index } : { pid: x.pid, quote: x.quote })) }));
+    return json(c, await p.audit({ answer: { question: a.question, sentences, createdAt: a.createdAt, payer: getAddress(a.payer), signature: a.signature as Hex }, batches, claim, citations }));
   });
   app.get("/pub/:slug/batches", async (c) => {
     if (!allow(`batches:${ip(c)}`, 30, 10 * 60_000)) throw new HttpError(429, "too many requests, please slow down");
@@ -723,7 +991,24 @@ export function buildPublisherApp(): Hono {
   });
   app.get("/pub/:slug/reads", async (c) => {
     if (!allow(`reads:${ip(c)}`, 20, 10 * 60_000)) throw new HttpError(429, "too many requests, please slow down");
-    return json(c, await get(c.req.param("slug")).checkReads());
+    return json(c, await get(c.req.param("slug")).checkUsageRecords(0));
+  });
+  app.get("/pub/:slug/training", async (c) => {
+    if (!allow(`reads:${ip(c)}`, 20, 10 * 60_000)) throw new HttpError(429, "too many requests, please slow down");
+    return json(c, await get(c.req.param("slug")).checkUsageRecords(1));
+  });
+  // claim evidence: the exact bytes whose keccak256 is on the ledger, by claim id or answer id
+  app.get("/pub/:slug/claims/:file", (c) => {
+    const ref = c.req.param("file").replace(/\.json$/, "");
+    const bytes = get(c.req.param("slug")).evidence(ref);
+    return bytes === undefined ? json(c, { error: "no evidence for that claim" }, 404) : c.body(bytes, 200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+  });
+  app.get("/pub/:slug/claims", (c) => json(c, { claims: get(c.req.param("slug")).claimsFiled.get().list.slice(0, 100) }));
+  app.post("/pub/:slug/claims/:id/escalate", async (c) => {
+    if (!publisherOperator(c.req.header("x-operator-token"))) throw new HttpError(401, "escalating a claim needs this publisher's operator token");
+    const id = Number(c.req.param("id"));
+    if (!Number.isInteger(id) || id < 0) throw new HttpError(400, "claim id must be a number");
+    return json(c, await get(c.req.param("slug")).escalate(id));
   });
   app.get("/pub/:slug/statement", async (c) => {
     const p = get(c.req.param("slug"));
@@ -735,6 +1020,7 @@ export function buildPublisherApp(): Hono {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
+  (await import("../shared/production.ts")).assertProductionProfile("publisher agents");
   const port = settings.publisherPort();
   const app = buildPublisherApp();
   serve({ fetch: app.fetch, port, hostname: envOpt("BIND_HOST") ?? "127.0.0.1" });

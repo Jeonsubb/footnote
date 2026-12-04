@@ -6,7 +6,7 @@ import { loadCorpus, proofOf } from "../src/shared/corpus.ts";
 
 const a = privateKeyToAccount(generatePrivateKey());
 const b = privateKeyToAccount(generatePrivateKey());
-const base: ReceiptFields = { chainId: 133, ledger: "0xff613d2486b48d122d5db72ccca38f37555101b4", sourceId: `0x${"11".repeat(32)}`, contentRoot: `0x${"22".repeat(32)}`, payer: a.address, indexes: [7, 3, 3, 12], issuedAt: 1_800_000_000, nonce: `0x${"ab".repeat(32)}`, readPrice: 0n };
+const base: ReceiptFields = { chainId: 133, ledger: "0xff613d2486b48d122d5db72ccca38f37555101b4", sourceId: `0x${"11".repeat(32)}`, contentRoot: `0x${"22".repeat(32)}`, payer: a.address, indexes: [7, 3, 3, 12], issuedAt: 1_800_000_000, nonce: `0x${"ab".repeat(32)}`, usage: 0, price: 0n };
 
 test("indexes are written one way: sorted, without duplicates", () => {
   assert.deepEqual(normalizeIndexes([7, 3, 3, 12]), [3, 7, 12]);

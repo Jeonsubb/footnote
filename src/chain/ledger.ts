@@ -13,6 +13,8 @@ export interface SourceOnChain {
   pricePerCitation: bigint;
   /** Price per passage served, in token base units; 0 means reads are free. */
   pricePerRead: bigint;
+  /** Price per passage ingested for training (usage-1 receipts); 0 means the source is not licensed for training. */
+  pricePerTrain: bigint;
   passageCount: number;
   version: number;
   active: boolean;
@@ -36,6 +38,8 @@ export interface Tab {
   batched: bigint;
   /** Passages paid for as reads; not part of `citations`. */
   reads: bigint;
+  /** Passages paid for as training ingestion; not part of `citations` or `reads`. */
+  trained: bigint;
 }
 
 export interface BatchOnChain {
@@ -52,9 +56,9 @@ export interface BatchOnChain {
   uri: string;
 }
 
-/** 0 none, 1 open, 2 accepted, 3 refuted, 4 withdrawn */
-export type ClaimStatus = 0 | 1 | 2 | 3 | 4;
-export const CLAIM_STATUS = ["none", "open", "accepted", "refuted", "withdrawn"] as const;
+/** 0 none, 1 open, 2 accepted, 3 refuted, 4 withdrawn, 5 escalated, 6 upheld, 7 dismissed, 8 expired, 9 mooted */
+export type ClaimStatus = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+export const CLAIM_STATUS = ["none", "open", "accepted", "refuted", "withdrawn", "escalated", "upheld", "dismissed", "expired", "mooted"] as const;
 
 export interface ClaimOnChain {
   id: number;
@@ -62,14 +66,25 @@ export interface ClaimOnChain {
   payer: Hex;
   claimant: Hex;
   answerId: Hex;
-  /** Price per citation when the claim was filed; acceptance charges this. */
+  /** Price per citation when the claim was filed; acceptance charges this, a ruling at most this. */
   price: bigint;
   version: number;
   filedAt: bigint;
+  /** Last change of status. */
   decidedAt: bigint;
+  refutedAt: bigint;
+  escalatedAt: bigint;
+  ruledAt: bigint;
   status: ClaimStatus;
+  /** Strictly ascending. */
   indexes: number[];
   evidenceUri: string;
+  /** Hash of the evidence file, committed at filing. */
+  evidenceHash: Hex;
+  /** Hash of the arbiter's published ruling record (zero until ruled). */
+  rulingHash: Hex;
+  /** Who paid the escalation fee (zero until escalated). */
+  escalator: Hex;
 }
 
 export interface SettlementOnChain {
@@ -98,7 +113,7 @@ export const paymentIdHash = (paymentRequestId: string): Hex => keccak256(string
 export async function getSource(sourceId: Hex): Promise<SourceOnChain | null> {
   const s = await publicClient().readContract({ ...base(), functionName: "getSource", args: [sourceId] });
   if (s.owner === "0x0000000000000000000000000000000000000000") return null;
-  return { owner: s.owner, payTo: s.payTo, pricePerCitation: s.pricePerCitation, pricePerRead: s.pricePerRead, passageCount: s.passageCount, version: s.version, active: s.active, retired: s.retired, bondUnlockAt: s.bondUnlockAt, bond: s.bond, contentRoot: s.contentRoot, uri: s.uri };
+  return { owner: s.owner, payTo: s.payTo, pricePerCitation: s.pricePerCitation, pricePerRead: s.pricePerRead, pricePerTrain: s.pricePerTrain, passageCount: s.passageCount, version: s.version, active: s.active, retired: s.retired, bondUnlockAt: s.bondUnlockAt, bond: s.bond, contentRoot: s.contentRoot, uri: s.uri };
 }
 
 /** Smallest bond (wei) a source must deposit to register. */
@@ -115,7 +130,7 @@ export async function listSourceIds(): Promise<Hex[]> {
 
 export async function tabOf(payer: Hex, sourceId: Hex): Promise<Tab> {
   const t = await publicClient().readContract({ ...base(), functionName: "tabOf", args: [payer, sourceId] });
-  return { due: t.due, reported: t.reported, paid: t.paid, citations: t.citations, batched: t.batched, reads: t.reads };
+  return { due: t.due, reported: t.reported, paid: t.paid, citations: t.citations, batched: t.batched, reads: t.reads, trained: t.trained };
 }
 
 export async function getSettlement(id: number): Promise<SettlementOnChain> {
@@ -159,13 +174,52 @@ function eventIn(receipt: TransactionReceipt, eventName: string): Record<string,
   throw new Error(`transaction ${receipt.transactionHash} has no ${eventName} event`);
 }
 
-/** Registers a source; `bond` (wei, at least minBond()) is sent with the transaction. */
-export function registerSource(account: PrivateKeyAccount, a: { sourceId: Hex; payTo: Hex; price: bigint; readPrice: bigint; root: Hex; count: number; uri: string; bond: bigint }) {
-  return send(account, "registerSource", [a.sourceId, a.payTo, a.price, a.readPrice, a.root, a.count, a.uri], a.bond);
+/** Registers a source; `bond` (wei, at least minBond()) is sent with the transaction. `trainPrice` 0 means no training licence. */
+export function registerSource(account: PrivateKeyAccount, a: { sourceId: Hex; payTo: Hex; price: bigint; readPrice: bigint; trainPrice: bigint; root: Hex; count: number; uri: string; bond: bigint }) {
+  return send(account, "registerSource", [a.sourceId, a.payTo, a.price, a.readPrice, a.trainPrice, a.root, a.count, a.uri], a.bond);
 }
 
-export function updateSource(account: PrivateKeyAccount, a: { sourceId: Hex; payTo: Hex; price: bigint; readPrice: bigint; root: Hex; count: number; active: boolean; uri: string }) {
-  return send(account, "updateSource", [a.sourceId, a.payTo, a.price, a.readPrice, a.root, a.count, a.active, a.uri]);
+export function updateSource(account: PrivateKeyAccount, a: { sourceId: Hex; payTo: Hex; price: bigint; readPrice: bigint; trainPrice: bigint; root: Hex; count: number; active: boolean; uri: string }) {
+  return send(account, "updateSource", [a.sourceId, a.payTo, a.price, a.readPrice, a.trainPrice, a.root, a.count, a.active, a.uri]);
+}
+
+/** The content root a source had at `version` (zero for a version that never existed). */
+export function versionRoot(sourceId: Hex, version: number): Promise<Hex> {
+  return publicClient().readContract({ ...base(), functionName: "versionRoot", args: [sourceId, version] });
+}
+
+export interface PriceEntry {
+  /** Unix seconds of the block the terms were set in. */
+  at: bigint;
+  block: bigint;
+  pricePerCitation: bigint;
+  pricePerRead: bigint;
+  pricePerTrain: bigint;
+  version: number;
+}
+
+/** Every set of terms a source had, oldest first, from its SourceRegistered and SourceUpdated events. */
+export async function priceHistory(sourceId: Hex): Promise<PriceEntry[]> {
+  const pc = publicClient();
+  const [reg, upd] = await Promise.all([eventLogs("SourceRegistered", sourceId), eventLogs("SourceUpdated", sourceId)]);
+  const rows = [
+    ...reg.map((l) => ({ l, version: 1 })),
+    ...upd.map((l) => ({ l, version: Number((l.args as { version: number }).version) })),
+  ].sort((x, y) => (x.l.blockNumber === y.l.blockNumber ? Number(x.l.logIndex) - Number(y.l.logIndex) : x.l.blockNumber! < y.l.blockNumber! ? -1 : 1));
+  const times = new Map<bigint, bigint>();
+  for (const b of new Set(rows.map((r) => r.l.blockNumber!))) times.set(b, (await pc.getBlock({ blockNumber: b })).timestamp);
+  return rows.map(({ l, version }) => {
+    const a = l.args as { pricePerCitation: bigint; pricePerRead: bigint; pricePerTrain: bigint };
+    return { at: times.get(l.blockNumber!)!, block: l.blockNumber!, pricePerCitation: a.pricePerCitation, pricePerRead: a.pricePerRead, pricePerTrain: a.pricePerTrain, version };
+  });
+}
+
+/** The terms in effect at `unixSeconds` (the last change at or before it), or undefined before registration. */
+export async function priceAt(sourceId: Hex, unixSeconds: number | bigint): Promise<PriceEntry | undefined> {
+  const t = BigInt(unixSeconds);
+  let found: PriceEntry | undefined;
+  for (const e of await priceHistory(sourceId)) if (e.at <= t) found = e;
+  return found;
 }
 
 /** Takes a source out for good; its bond unlocks after seven days. */
@@ -235,9 +289,10 @@ export function verifyBatchCitationOnChain(batchId: number, answerId: Hex, index
 }
 
 /** Whether this payer already recorded this batch root (or receipts root) for this source. */
-export async function rootRecorded(kind: "batch" | "reads", payer: Hex, sourceId: Hex, root: Hex): Promise<boolean> {
+export async function rootRecorded(kind: "batch" | "reads" | "training", payer: Hex, sourceId: Hex, root: Hex): Promise<boolean> {
   const key = keccak256(encodeAbiParameters([{ type: "address" }, { type: "bytes32" }, { type: "bytes32" }], [payer.toLowerCase() as Hex, sourceId, root]));
-  return publicClient().readContract({ ...base(), functionName: kind === "batch" ? "batchRootUsed" : "readsRootUsed", args: [key] });
+  const fn = kind === "batch" ? "batchRootUsed" : kind === "reads" ? "readsRootUsed" : "trainRootUsed";
+  return publicClient().readContract({ ...base(), functionName: fn, args: [key] } as never) as Promise<boolean>;
 }
 
 // ------------------------------------------------------------------ reads
@@ -286,13 +341,14 @@ function ledgerDeployBlock(): bigint {
   }
 }
 
-/** Every ReadsRecorded event of this ledger, oldest first, optionally for one source. */
-export async function readsRecords(sourceId?: Hex): Promise<ReadsRecord[]> {
+type LedgerEvent = "ReadsRecorded" | "TrainingRecorded" | "SourceRegistered" | "SourceUpdated";
+
+/** This ledger's `eventName` logs, oldest first, optionally for one source (all four events index sourceId). */
+async function eventLogs(eventName: LedgerEvent, sourceId?: Hex) {
   const pc = publicClient();
-  const latest = await pc.getBlockNumber();
+  const latest = await pc.getBlockNumber({ cacheTime: 0 }); // not the client's cached head: a record just mined must be seen
   const from = ledgerDeployBlock();
-  const query = (fromBlock: bigint, toBlock: bigint) =>
-    pc.getContractEvents({ ...base(), eventName: "ReadsRecorded", args: sourceId ? { sourceId } : undefined, fromBlock, toBlock });
+  const query = (fromBlock: bigint, toBlock: bigint) => pc.getContractEvents({ ...base(), eventName, args: sourceId ? { sourceId } : undefined, fromBlock, toBlock } as never);
   let logs: Awaited<ReturnType<typeof query>>;
   try {
     logs = await query(from, latest);
@@ -302,18 +358,32 @@ export async function readsRecords(sourceId?: Hex): Promise<ReadsRecord[]> {
     const step = 50_000n;
     for (let b = from; b <= latest; b += step) logs.push(...(await query(b, b + step - 1n > latest ? latest : b + step - 1n)));
   }
-  return logs.map((l) => ({
-    payer: l.args.payer!,
-    sourceId: l.args.sourceId!,
-    root: l.args.receiptsRoot!,
-    passages: Number(l.args.passages),
-    price: l.args.price!,
-    amount: l.args.amount!,
-    version: Number(l.args.version),
-    uri: l.args.uri!,
-    txHash: l.transactionHash!,
-    blockNumber: l.blockNumber!,
-  }));
+  return logs as unknown as { args: Record<string, unknown>; transactionHash: Hex | null; blockNumber: bigint | null; logIndex: number | null }[];
+}
+
+async function receiptRecords(eventName: "ReadsRecorded" | "TrainingRecorded", sourceId?: Hex): Promise<ReadsRecord[]> {
+  return (await eventLogs(eventName, sourceId)).map((l) => {
+    const a = l.args as { payer: Hex; sourceId: Hex; receiptsRoot: Hex; passages: number; price: bigint; amount: bigint; version: number; uri: string };
+    return { payer: a.payer, sourceId: a.sourceId, root: a.receiptsRoot, passages: Number(a.passages), price: a.price, amount: a.amount, version: Number(a.version), uri: a.uri, txHash: l.transactionHash!, blockNumber: l.blockNumber! };
+  });
+}
+
+/** Every ReadsRecorded event of this ledger, oldest first, optionally for one source. */
+export function readsRecords(sourceId?: Hex): Promise<ReadsRecord[]> {
+  return receiptRecords("ReadsRecorded", sourceId);
+}
+
+/** Every TrainingRecorded event of this ledger, oldest first, optionally for one source (same shape as reads). */
+export function trainingRecords(sourceId?: Hex): Promise<ReadsRecord[]> {
+  return receiptRecords("TrainingRecorded", sourceId);
+}
+
+/**
+ * Pays for `passages` passages ingested for training under the usage-1 receipts listed at `uri`; same leaf
+ * (readLeaf) and root rules as recordReads. A root already paid for as reads cannot be used here, nor the other way.
+ */
+export function recordTraining(account: PrivateKeyAccount, a: { sourceId: Hex; receiptsRoot: Hex; passages: number; expectedTrainPrice: bigint; expectedVersion: number; uri: string }) {
+  return send(account, "recordTraining", [a.sourceId, a.receiptsRoot, a.passages, a.expectedTrainPrice, a.expectedVersion, a.uri]);
 }
 
 // ----------------------------------------------------------------- claims
@@ -334,29 +404,40 @@ export function answerSignerOnChain(answerId: Hex, sig: Hex): Promise<Hex> {
 }
 
 /**
- * Source owner or payTo of an active source: states that `payer`'s answer used these passages (at most 16,
- * no duplicates, none recorded yet) without recording them. `payerSig` is the payer's signature over the
- * answer id (signAnswerId). One open claim per (payer, answer, source). The current price is stored.
+ * Source owner or payTo of an active source: states that `payer`'s answer used these passages (1 to 16, strictly
+ * ascending, none recorded yet) without recording them. `payerSig` is the payer's signature over the answer id
+ * (signAnswerId); `evidenceHash` commits to the evidence file at `evidenceUri`. One open claim per (payer, answer,
+ * source); none once a claim there was refuted, escalated, ruled, expired or mooted. The current price is stored.
  */
 export async function fileClaim(
   account: PrivateKeyAccount,
-  a: { sourceId: Hex; payer: Hex; answerId: Hex; indexes: number[]; evidenceUri: string; payerSig: Hex },
+  a: { sourceId: Hex; payer: Hex; answerId: Hex; indexes: number[]; evidenceUri: string; evidenceHash: Hex; payerSig: Hex },
 ): Promise<{ hash: Hex; claimId: number }> {
-  const receipt = await sendForReceipt(account, "fileClaim", [a.sourceId, a.payer, a.answerId, a.indexes, a.evidenceUri, a.payerSig]);
+  const receipt = await sendForReceipt(account, "fileClaim", [a.sourceId, a.payer, a.answerId, a.indexes, a.evidenceUri, a.evidenceHash, a.payerSig]);
   return { hash: receipt.transactionHash, claimId: Number(eventIn(receipt, "ClaimFiled").claimId) };
 }
 
-/** The named payer accepts: the passages are recorded as citations of that answer at the price stored in the claim. */
+/**
+ * The named payer accepts an open or escalated claim: the passages are recorded as citations of that answer at the
+ * price stored in the claim (an escalated claim's fee goes back to the escalator).
+ */
 export function acceptClaim(account: PrivateKeyAccount, claimId: number) {
   return send(account, "acceptClaim", [BigInt(claimId)]);
 }
 
-/** The open claim for (payer, answer, source), or undefined. */
+/** The open or escalated claim for (payer, answer, source), or undefined. */
 export async function openClaimOf(payer: Hex, answerId: Hex, sourceId: Hex): Promise<number | undefined> {
   const [open, id] = await publicClient().readContract({ ...base(), functionName: "openClaimOf", args: [payer, answerId, sourceId] });
   return open ? Number(id) : undefined;
 }
 
+/** Whether no new claim can be filed for (payer, answer, source): one there was refuted, escalated, ruled, expired or mooted. */
+export function claimClosed(payer: Hex, answerId: Hex, sourceId: Hex): Promise<boolean> {
+  const key = keccak256(encodeAbiParameters([{ type: "address" }, { type: "bytes32" }, { type: "bytes32" }], [payer.toLowerCase() as Hex, answerId, sourceId]));
+  return publicClient().readContract({ ...base(), functionName: "claimClosed", args: [key] });
+}
+
+/** The named payer refutes an open claim; `reason` at most 280 bytes. Closes the triple; the claimant may escalate within 7 days. */
 export function refuteClaim(account: PrivateKeyAccount, claimId: number, reason: string) {
   return send(account, "refuteClaim", [BigInt(claimId), reason]);
 }
@@ -365,9 +446,74 @@ export function withdrawClaim(account: PrivateKeyAccount, claimId: number) {
   return send(account, "withdrawClaim", [BigInt(claimId)]);
 }
 
+/** Who rules escalated claims (zero address: no arbitration on this ledger). */
+export function arbiterAddress(): Promise<Hex> {
+  return publicClient().readContract({ ...base(), functionName: "arbiter" });
+}
+
+/** Wei a claimant pays to escalate. */
+export function escalationFee(): Promise<bigint> {
+  return publicClient().readContract({ ...base(), functionName: "escalationFee" });
+}
+
+/** Seconds between escalation and the earliest ruling. */
+export function rulingDelay(): Promise<bigint> {
+  return publicClient().readContract({ ...base(), functionName: "rulingDelay" });
+}
+
+/**
+ * The claimant (or the source's owner or payTo) escalates a refuted claim within 7 days of the refutation, or an
+ * open claim unanswered for 7 days. Pays the ledger's escalation fee, read first.
+ */
+export async function escalateClaim(account: PrivateKeyAccount, claimId: number): Promise<Hex> {
+  return send(account, "escalateClaim", [BigInt(claimId)], await escalationFee());
+}
+
+/**
+ * The arbiter rules an escalated claim, between rulingDelay() and 14 days after escalation: `indexes` a strictly
+ * ascending subset of the claim's (empty dismisses), `price` at most the claim's stored price, `rulingHash` the hash
+ * of the published ruling record, `reason` at most 280 bytes.
+ */
+export function ruleClaim(account: PrivateKeyAccount, a: { claimId: number; indexes: number[]; price: bigint; rulingHash: Hex; reason: string }): Promise<Hex> {
+  return send(account, "ruleClaim", [BigInt(a.claimId), a.indexes, a.price, a.rulingHash, a.reason]);
+}
+
+/** Anyone closes an escalation not ruled within 14 days; the fee is credited back to the escalator. */
+export function expireEscalation(account: PrivateKeyAccount, claimId: number): Promise<Hex> {
+  return send(account, "expireEscalation", [BigInt(claimId)]);
+}
+
+/** Wei credited to an address by escalations (fees returned or awarded), withdrawable with withdrawCredit. */
+export function creditOf(address: Hex): Promise<bigint> {
+  return publicClient().readContract({ ...base(), functionName: "creditOf", args: [address] });
+}
+
+export function withdrawCredit(account: PrivateKeyAccount): Promise<Hex> {
+  return send(account, "withdrawCredit", []);
+}
+
 export async function getClaim(id: number): Promise<ClaimOnChain> {
   const c = await publicClient().readContract({ ...base(), functionName: "getClaim", args: [BigInt(id)] });
-  return { id, sourceId: c.sourceId, payer: c.payer, claimant: c.claimant, answerId: c.answerId, price: c.price, version: c.version, filedAt: c.filedAt, decidedAt: c.decidedAt, status: c.status as ClaimStatus, indexes: [...c.indexes], evidenceUri: c.evidenceUri };
+  return {
+    id,
+    sourceId: c.sourceId,
+    payer: c.payer,
+    claimant: c.claimant,
+    answerId: c.answerId,
+    price: c.price,
+    version: c.version,
+    filedAt: c.filedAt,
+    decidedAt: c.decidedAt,
+    refutedAt: c.refutedAt,
+    escalatedAt: c.escalatedAt,
+    ruledAt: c.ruledAt,
+    status: c.status as ClaimStatus,
+    indexes: [...c.indexes],
+    evidenceUri: c.evidenceUri,
+    evidenceHash: c.evidenceHash,
+    rulingHash: c.rulingHash,
+    escalator: c.escalator,
+  };
 }
 
 export async function claimCount(): Promise<number> {
@@ -381,9 +527,10 @@ export async function claimCount(): Promise<number> {
  * exactly the recipients the agent would pay.
  */
 export async function trustedPayees(): Promise<Payee[]> {
-  const { trustList, ownerMatches } = await import("../shared/trust.ts");
+  // the configured trust list only: an admitted source is confirmed on its own (design 005, review change 11)
+  const { configuredTrustList, ownerMatches } = await import("../shared/trust.ts");
   const out: Payee[] = [];
-  for (const t of trustList()) {
+  for (const t of configuredTrustList()) {
     const src = await getSource(t.sourceId);
     out.push({ sourceId: t.sourceId, payTo: src && ownerMatches(t, src.owner) ? src.payTo : undefined });
   }

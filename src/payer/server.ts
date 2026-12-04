@@ -11,10 +11,14 @@ import { envOpt, paths, settings } from "../shared/config.ts";
 import { clientIp, HttpError, RateLimiter } from "../shared/http.ts";
 import { toJson } from "../shared/store.ts";
 import { handleMcpRequest } from "../mcp/http.ts";
-import { ask, auditAnswer, discoverPublishers, getAnswer, hspStatus, ledgerRows, listAnswers, markBatched, markReads, markStale, payerAccount, payerAddress } from "./agent.ts";
+import { assertProductionProfile, isProduction } from "../shared/production.ts";
+import { getSource, minBond } from "../chain/ledger.ts";
+import { admit, admittedSources, block, blockList, configuredTrustList } from "../shared/trust.ts";
+import { ask, auditAnswer, discoverPublishers, forgetHeld, getAnswer, hspStatus, ingestForTraining, ledgerRows, listAnswers, markBatched, markReads, markStale, payerAccount, payerAddress } from "./agent.ts";
+import { checkCandidate, discoverOpen, openDiscoveryOn, openSources, setOpenStatus, startDiscovery } from "./discovery.ts";
 import { dueSources, flushSourceLocked, queued, readBatchFile, recordMode, type FlushNotes } from "./batch.ts";
-import { acceptClaimFor, listClaims, refuteClaimFor, setClaimFlush } from "./claims.ts";
-import { approveIntent, approveMany, advanceIntent, currentOperatorCode, dismissIntent, releaseIntent, listIntents, prepareAll, prepareSettlement, publicIntent, runIntent, setBeforePrepare, settlementsView, startSweeper, submitIntent, submitMany } from "./settle.ts";
+import { acceptClaimFor, listClaims, refuteClaimFor, setClaimFlush, syncRulings } from "./claims.ts";
+import { approveIntent, approveMany, advanceIntent, currentOperatorCode, dismissIntent, payeeCode, releaseIntent, listIntents, prepareAll, prepareSettlement, publicIntent, runIntent, setBeforePrepare, settlementsView, startSweeper, submitIntent, submitMany } from "./settle.ts";
 
 /** Writes what is queued for a source (batched citations, reads) to the ledger; one flush at a time per source. */
 export const flushFor = async (sourceId: Hex) => {
@@ -27,12 +31,15 @@ export const flushFor = async (sourceId: Hex) => {
 setClaimFlush((sourceId) => flushFor(sourceId));
 setBeforePrepare(async (sourceId) => {
   const q = queued(sourceId);
-  if (q.citations || q.reads) await flushFor(sourceId);
+  if (q.citations || q.reads || q.training) await flushFor(sourceId);
 });
 
-/** Flushes every source whose queue is due, every minute. */
+/** Flushes every source whose queue is due, and takes in upheld rulings, every minute. */
 export function startFlusher(everyMs = 60_000): NodeJS.Timeout {
-  return setInterval(() => void Promise.all(dueSources().map((s) => flushFor(s).catch(() => undefined))), everyMs);
+  return setInterval(() => {
+    void Promise.all(dueSources().map((s) => flushFor(s).catch(() => undefined)));
+    void syncRulings().catch(() => 0);
+  }, everyMs);
 }
 
 const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon" };
@@ -88,6 +95,7 @@ export function buildPayerApp(): Hono {
       publishers: publishers.length,
       operatorTokenRequired: Boolean(settings.operatorToken()) || settings.hspMode() === "real",
       recordMode: recordMode(),
+      production: isProduction(), // real money: the web app shows a banner
       queued: queued(),
     });
   });
@@ -100,7 +108,9 @@ export function buildPayerApp(): Hono {
       hspMode: settings.hspMode(),
       merchantName: settings.merchantName(),
       payer: payerAddress(),
-      payees: publishers.map((p) => ({ name: p.name, sourceId: p.sourceId, payTo: p.onChain.payTo })),
+      // the code covers the configured sources; admitted open sources are confirmed one by one when they are admitted (design 005, decision 11)
+      payees: publishers.filter((p) => configuredTrustList().some((t) => t.sourceId.toLowerCase() === p.sourceId)).map((p) => ({ name: p.name, sourceId: p.sourceId, payTo: p.onChain.payTo })),
+      admitted: admittedSources().map((a) => ({ sourceId: a.sourceId, origin: a.origin, owner: a.owner, payTo: a.payTo, code: a.code, admittedAt: a.admittedAt })),
       code,
       confirmed: settings.operatorConfirmed() === code,
       needed: settings.hspMode() === "real",
@@ -172,6 +182,59 @@ export function buildPayerApp(): Hono {
     if (!settings.operatorToken()) throw new HttpError(503, "deciding claims is disabled: OPERATOR_TOKEN is not configured on this server");
     requireOperator(header);
   };
+  // --- open discovery (design 005, D; decisions 9 to 11): what was found, and the operator's admit and block ---
+  app.get("/api/sources/open", (c) => json(c, { enabled: openDiscoveryOn(), list: openSources(), admitted: admittedSources(), blocked: blockList() }));
+  app.post("/api/sources/discover", async (c) => {
+    requireClaimOperator(c.req.header("x-operator-token"));
+    if (!openDiscoveryOn()) throw new HttpError(409, "open discovery is off (PAYER_OPEN_DISCOVERY=1 turns it on)");
+    return json(c, { list: await discoverOpen(true) });
+  });
+  const sourceIdParam = (c: any): Hex => {
+    const id = String(c.req.param("id"));
+    if (!/^0x[0-9a-fA-F]{64}$/.test(id)) throw new HttpError(400, "source id must be 32 bytes of hex");
+    return id.toLowerCase() as Hex;
+  };
+  app.post("/api/sources/:id/admit", async (c) => {
+    requireClaimOperator(c.req.header("x-operator-token"));
+    const id = sourceIdParam(c);
+    if (configuredTrustList().some((t) => t.sourceId.toLowerCase() === id)) throw new HttpError(409, "this source is already on the configured trust list");
+    const onChain = await getSource(id);
+    if (!onChain) throw new HttpError(404, "no such source on the ledger");
+    // checked again now: what the operator admits is what holds at this moment
+    const fresh = await checkCandidate(id, onChain, BigInt(envOpt("PAYER_OPEN_MIN_BOND") ?? (await minBond()).toString()));
+    if (fresh.status !== "found" || !fresh.origin) throw new HttpError(409, `the source does not pass the checks: ${fresh.problems.join("; ") || fresh.status}`);
+    const entry = { sourceId: id, owner: fresh.owner, payTo: fresh.payTo, origin: fresh.origin, code: payeeCode(id, fresh.payTo), name: fresh.name, admittedAt: new Date().toISOString(), checkedAt: fresh.checkedAt };
+    admit(entry);
+    setOpenStatus(id, "admitted");
+    await discoverPublishers(true).catch(() => []);
+    return json(c, { admitted: entry });
+  });
+  app.post("/api/sources/:id/block", async (c) => {
+    requireClaimOperator(c.req.header("x-operator-token"));
+    const id = sourceIdParam(c);
+    const body = (await c.req.json().catch(() => ({}))) as { by?: unknown };
+    const by = body.by === "owner" || body.by === "origin" ? body.by : "source";
+    const known = openSources().find((o) => o.sourceId.toLowerCase() === id) ?? admittedSources().find((a) => a.sourceId.toLowerCase() === id);
+    const onChain = await getSource(id).catch(() => null);
+    if (by === "owner" && !onChain) throw new HttpError(404, "no such source on the ledger");
+    if (by === "origin" && !known?.origin) throw new HttpError(409, "no proven origin is known for this source");
+    block(by === "owner" ? { owner: onChain!.owner } : by === "origin" ? { origin: known!.origin } : { sourceId: id });
+    setOpenStatus(id, "blocked");
+    forgetHeld(id);
+    await discoverPublishers(true).catch(() => []);
+    return json(c, { blocked: blockList() });
+  });
+
+  // --- training ingestion (design 005, C; decision 13): one process holds the key and the queue ---
+  app.post("/api/train/ingest", async (c) => {
+    if (isProduction() && envOpt("PROD_ALLOW_TRAINING") !== "yes") throw new HttpError(403, "training ingestion is off in production unless PROD_ALLOW_TRAINING=yes");
+    requireClaimOperator(c.req.header("x-operator-token"));
+    const body = (await c.req.json().catch(() => ({}))) as { sourceId?: unknown; max?: unknown };
+    if (typeof body.sourceId !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(body.sourceId)) throw new HttpError(400, "sourceId (32 bytes of hex) is required");
+    const max = Number.isInteger(body.max) ? Math.min(Math.max(body.max as number, 1), 1000) : 50;
+    return json(c, await ingestForTraining(body.sourceId as Hex, max));
+  });
+
   app.post("/api/claims/:id/accept", async (c) => {
     requireClaimOperator(c.req.header("x-operator-token"));
     return json(c, await acceptClaimFor(claimId(c)));
@@ -211,6 +274,8 @@ export function buildPayerApp(): Hono {
       queued: queued(pub.sourceId),
       answers: mine.length,
       reads: mine.flatMap((a) => (a.reads ?? []).filter((r) => r.sourceId.toLowerCase() === sid)).reduce((n, r) => n + r.passages, 0),
+      trained: (tab as { trained?: bigint } | undefined)?.trained ?? 0n, // passages ingested for training and recorded on the ledger
+      admitted: admittedSources().find((a) => a.sourceId.toLowerCase() === sid) ?? null,
       passages: [...passages.values()].sort((x, y) => y.cited - x.cited),
       batches: [...new Map(mine.flatMap((a) => a.charges.filter((x) => x.sourceId.toLowerCase() === sid && x.batch).map((x) => [x.batch!.id, x.batch!] as const))).values()],
       claims,
@@ -289,9 +354,11 @@ export function buildPayerApp(): Hono {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
+  assertProductionProfile("answering agent");
   const port = settings.payerPort();
   serve({ fetch: buildPayerApp().fetch, port, hostname: envOpt("BIND_HOST") ?? "127.0.0.1" });
   startSweeper();
   startFlusher();
+  startDiscovery();
   console.log(`answering agent on http://127.0.0.1:${port}  payer ${payerAddress()}  HSP ${settings.hspMode()}`);
 }

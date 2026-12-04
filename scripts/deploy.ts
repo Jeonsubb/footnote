@@ -24,7 +24,16 @@ const record: Record<string, unknown> = existsSync(file) ? JSON.parse(readFileSy
 const force = process.argv.includes("--force");
 
 if (!envOpt("LEDGER_ADDRESS") || force) {
-  const d = await deploy("FootnoteLedger", FootnoteLedgerAbi, FootnoteLedgerBytecode, [BigInt(envOpt("LEDGER_MIN_BOND") ?? "10000000000000000")]); // minBond in wei, default 0.01 HSK
+  // constructor (v3): minBond (wei, default 0.01 HSK), arbiter (ARBITER_ADDRESS, else ARBITER_KEY's address, else none),
+  // escalation fee (wei, default 0.001 HSK), ruling delay (seconds, default 48 h)
+  const arbiterKey = envOpt("ARBITER_KEY");
+  const arbiter = envOpt("ARBITER_ADDRESS") ?? (arbiterKey ? accountFromEnv("ARBITER_KEY").address : "0x0000000000000000000000000000000000000000");
+  const minBondWei = BigInt(envOpt("LEDGER_MIN_BOND") ?? "10000000000000000");
+  const fee = BigInt(envOpt("ESCALATION_FEE") ?? "1000000000000000");
+  const delay = BigInt(envOpt("RULING_DELAY_S") ?? "172800");
+  console.log(`constructor: minBond ${minBondWei} wei, arbiter ${arbiter}, escalation fee ${fee} wei, ruling delay ${delay} s`);
+  const d = await deploy("FootnoteLedger", FootnoteLedgerAbi, FootnoteLedgerBytecode, [minBondWei, arbiter, fee, delay]);
+  Object.assign(d, { version: 3, minBond: minBondWei.toString(), arbiter, escalationFee: fee.toString(), rulingDelay: delay.toString() });
   record.FootnoteLedger = d;
   writeEnv({ LEDGER_ADDRESS: d.address });
 } else console.log(`FootnoteLedger already at ${envOpt("LEDGER_ADDRESS")}`);

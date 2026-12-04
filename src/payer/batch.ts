@@ -14,7 +14,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Hex } from "viem";
 import { withLedgerLock } from "../chain/lock.ts";
-import { batchCount, batchLeaf, getBatch, getSource, readLeaf, recordCitationBatch, recordReads } from "../chain/ledger.ts";
+import { readdirSync } from "node:fs";
+import { batchCount, batchLeaf, getBatch, getSource, readLeaf, recordCitationBatch, recordReads, recordTraining } from "../chain/ledger.ts";
 import { envInt, envOpt, paths, settings } from "../shared/config.ts";
 import { buildTree, proofFor } from "../shared/merkle.ts";
 import { JsonStore, replacer } from "../shared/store.ts";
@@ -63,7 +64,13 @@ export interface BatchFile {
   recordedAt?: string;
 }
 
-const queue = new JsonStore<{ citations: QueuedCitation[]; reads: QueuedRead[]; recorded?: string[]; readsRecorded?: string[] }>("batch-queue.json", { citations: [], reads: [] });
+/**
+ * Training fees (design 005, C and decision 12) are queued like reads, from usage-1 receipts, with their own
+ * recorded set. A receipt digest can be paid for as a read or as training, never both: each queue refuses the
+ * other's digests.
+ */
+const queue = new JsonStore<{ citations: QueuedCitation[]; reads: QueuedRead[]; training?: QueuedRead[]; recorded?: string[]; readsRecorded?: string[]; trainingRecorded?: string[] }>("batch-queue.json", { citations: [], reads: [] });
+const maxTrainPrice = () => BigInt(envInt("PAYER_MAX_TRAIN_PRICE", 20_000, 0));
 const citeKey = (sourceId: Hex, answerId: Hex, index: number) => `${sourceId}:${answerId}:${index}`.toLowerCase();
 const maxReadPrice = () => BigInt(envInt("PAYER_MAX_READ_PRICE", 10_000, 0));
 const batchDir = () => resolve(paths.var, "batches");
@@ -83,16 +90,49 @@ export function queueCitations(items: QueuedCitation[]): void {
   });
 }
 
+const usedDigest = (q: ReturnType<typeof queue.get>, d: Hex) => {
+  const k = d.toLowerCase();
+  return q.reads.some((r) => r.receiptDigest.toLowerCase() === k) || (q.training ?? []).some((r) => r.receiptDigest.toLowerCase() === k) || (q.readsRecorded ?? []).includes(k) || (q.trainingRecorded ?? []).includes(k);
+};
+
 export function queueRead(item: QueuedRead): void {
   queue.update((q) => {
-    if (!q.reads.some((r) => r.receiptDigest === item.receiptDigest) && !(q.readsRecorded ?? []).includes(item.receiptDigest.toLowerCase())) q.reads.push(item);
+    if (!usedDigest(q, item.receiptDigest)) q.reads.push(item);
   });
 }
 
-export function queued(sourceId?: Hex): { citations: number; reads: number } {
+/** Queues a training fee for a usage-1 receipt; `readPrice` is the training price signed into it. */
+export function queueTraining(item: QueuedRead): boolean {
+  let added = false;
+  queue.update((q) => {
+    q.training ??= [];
+    if (usedDigest(q, item.receiptDigest)) return;
+    q.training.push(item);
+    added = true;
+  });
+  return added;
+}
+
+export function queued(sourceId?: Hex): { citations: number; reads: number; training: number } {
   const q = queue.get();
   const mine = <T extends { sourceId: Hex }>(l: T[]) => (sourceId ? l.filter((x) => x.sourceId.toLowerCase() === sourceId.toLowerCase()) : l);
-  return { citations: mine(q.citations).length, reads: mine(q.reads).reduce((n, r) => n + r.passages, 0) };
+  return { citations: mine(q.citations).length, reads: mine(q.reads).reduce((n, r) => n + r.passages, 0), training: mine(q.training ?? []).reduce((n, r) => n + r.passages, 0) };
+}
+
+/** The recorded batch (by id) whose file holds a passage of a source for an answer, from the batch files kept here. */
+export function batchHoldingFor(answerId: Hex, sourceId: Hex, index: number): number | undefined {
+  let files: string[] = [];
+  try {
+    files = readdirSync(batchDir()).filter((f) => f.endsWith(".json"));
+  } catch {
+    return undefined;
+  }
+  for (const f of files) {
+    const b = readBatchFile(f.replace(/\.json$/, ""));
+    if (!b || b.kind !== "footnote-citation-batch" || b.batchId === undefined || b.sourceId.toLowerCase() !== sourceId.toLowerCase()) continue;
+    if (b.entries.some((e) => e.answerId.toLowerCase() === answerId.toLowerCase() && e.index === index)) return b.batchId;
+  }
+  return undefined;
 }
 
 export function readBatchFile(root: string): BatchFile | undefined {
@@ -107,7 +147,7 @@ function writeBatchFile(b: BatchFile): void {
   writeFileSync(resolve(batchDir(), `${b.root.toLowerCase()}.json`), JSON.stringify(b, replacer, 2), { mode: 0o644 });
 }
 
-function writeReadsFile(f: { kind: "footnote-reads"; ledger: Hex; chainId: number; payer: Hex; sourceId: Hex; root: Hex; passages: number; price: bigint; leaf: string; receipts: { receiptDigest: Hex; passages: number }[] }): void {
+function writeReadsFile(f: { kind: "footnote-reads" | "footnote-training"; ledger: Hex; chainId: number; payer: Hex; sourceId: Hex; root: Hex; passages: number; price: bigint; leaf: string; receipts: { receiptDigest: Hex; passages: number }[] }): void {
   mkdirSync(batchDir(), { recursive: true });
   writeFileSync(resolve(batchDir(), `${f.root.toLowerCase()}.json`), JSON.stringify(f, replacer, 2), { mode: 0o644 });
 }
@@ -119,6 +159,7 @@ export interface FlushResult {
   sourceId: Hex;
   citations?: { tx: Hex; batchId: number; root: Hex; count: number } | { error: string };
   reads?: { tx: Hex; passages: number; receipts: Hex[] } | { error: string };
+  training?: { tx: Hex; passages: number; receipts: Hex[] } | { error: string };
 }
 
 const flushing = new Map<string, Promise<unknown>>();
@@ -244,6 +285,34 @@ export async function flushSource(payer: Hex, account: Parameters<typeof recordC
       }
     } else out.reads = { error: src.pricePerRead > maxReadPrice() ? "reads held: the publisher's read price is above this agent's ceiling" : "reads held: the publisher raised its read price after they were signed" };
   }
+
+  // ---- training: like reads, from usage-1 receipts, at most the price signed into each (design 005, decision 12)
+  const trainPrice = (src as { pricePerTrain?: bigint }).pricePerTrain ?? 0n;
+  const training = (queue.get().training ?? []).filter((r) => r.sourceId.toLowerCase() === sid);
+  if (training.length) {
+    const resendT = training.find((r) => r.pending)?.pending;
+    const group = resendT ? training.filter((r) => r.pending === resendT) : trainPrice > 0n && trainPrice <= maxTrainPrice() ? training.filter((r) => !r.pending && r.readPrice >= trainPrice) : [];
+    if (group.length) {
+      const passages = group.reduce((n, r) => n + r.passages, 0);
+      const root = buildTree(group.map((r) => readLeaf(r.receiptDigest, r.passages))).root;
+      writeReadsFile({ kind: "footnote-training", ledger: settings.ledger(), chainId: settings.chainId(), payer, sourceId, root, passages, price: trainPrice, leaf: "keccak256(bytes.concat(keccak256(abi.encode(receiptDigest, passages))))", receipts: group.map((r) => ({ receiptDigest: r.receiptDigest, passages: r.passages })) });
+      const sentT = new Set(group);
+      queue.update((q) => (q.training ?? []).forEach((r) => void (sentT.has(r) && (r.pending = root))));
+      const finishT = (tx: Hex) => {
+        queue.update((q) => {
+          q.training = (q.training ?? []).filter((r) => r.pending !== root);
+          q.trainingRecorded = [...(q.trainingRecorded ?? []), ...group.map((r) => r.receiptDigest.toLowerCase())].slice(-20_000);
+        });
+        out.training = { tx, passages, receipts: group.map((r) => r.receiptDigest) };
+      };
+      try {
+        finishT(await withLedgerLock(() => recordTraining(account, { sourceId, receiptsRoot: root, passages, expectedTrainPrice: trainPrice, expectedVersion: src.version, uri: `${publicBase()}/api/batches/${root}` })));
+      } catch (e) {
+        if (alreadyRecorded(e)) finishT("0x" as Hex);
+        else out.training = { error: `${(e as Error).message.split("\n")[0]!.slice(0, 160)} (the same record is sent again next time)` };
+      }
+    } else out.training = { error: trainPrice === 0n ? "training held: the publisher no longer licenses training; the fees signed for stay queued" : trainPrice > maxTrainPrice() ? "training held: the publisher's training price is above this agent's ceiling" : "training held: the publisher raised its training price after the receipts were signed" };
+  }
   return out;
 }
 
@@ -251,7 +320,7 @@ export async function flushSource(payer: Hex, account: Parameters<typeof recordC
 export function dueSources(): Hex[] {
   const q = queue.get();
   const by = new Map<string, { sourceId: Hex; n: number; oldest: number }>();
-  for (const x of [...q.citations, ...q.reads]) {
+  for (const x of [...q.citations, ...q.reads, ...(q.training ?? [])]) {
     const k = x.sourceId.toLowerCase();
     const e = by.get(k) ?? { sourceId: x.sourceId, n: 0, oldest: Date.parse(x.at) };
     e.n += "passages" in x ? 0 : 1;

@@ -1,0 +1,15 @@
+[Unit]
+Description=Footnote v3 (design 005): answering agent, publisher agents and arbiter in one process, beside v1 and v2
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/footnote-v3
+ExecStart=/usr/bin/node --max-old-space-size=200 --import tsx scripts/serve-all.ts
+Restart=always
+RestartSec=3
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=multi-user.target

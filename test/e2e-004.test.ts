@@ -33,7 +33,7 @@ before(async () => {
     PAYER_MAX_READ_SPEND: "", PAYER_MAX_READ_PRICE: "", PUBLISHER_FETCH_ALLOW_HOSTS: "127.0.0.1", PUBLISHER_CLAIM_MIN_AGE_S: "0", PUBLISHER_OPERATOR_TOKEN: "",
   });
   const { generatePrivateKey, privateKeyToAccount } = await import("viem/accounts");
-  const keyNames = ["DEPLOYER_KEY", "PAYER_KEY", "PUB1_KEY", "PUB2_KEY", "PUB3_KEY", "PUB4_KEY", "PUB5_KEY", "PUB6_KEY"];
+  const keyNames = ["DEPLOYER_KEY", "PAYER_KEY", "PUB1_KEY", "PUB2_KEY", "PUB3_KEY", "PUB4_KEY", "PUB5_KEY", "PUB6_KEY", "PUB7_KEY"];
   for (const name of keyNames) process.env[name] = generatePrivateKey();
   anvil = spawn(anvilBin, ["--port", String(RPC_PORT), "--chain-id", "133", "--silent"], { stdio: "ignore" });
   for (let i = 0; i < 50; i++) {
@@ -50,7 +50,7 @@ before(async () => {
     const hash = await wallet.deployContract({ abi: abi as never, bytecode: bytecode as Hex, args: args as never, account: deployer, chain: hskChain() });
     return (await publicClient().waitForTransactionReceipt({ hash })).contractAddress!;
   };
-  process.env.LEDGER_ADDRESS = await deploy(FootnoteLedgerAbi, FootnoteLedgerBytecode, [MIN_BOND]);
+  process.env.LEDGER_ADDRESS = await deploy(FootnoteLedgerAbi, FootnoteLedgerBytecode, [MIN_BOND, "0x0000000000000000000000000000000000000000", 0n, 0n]);
   process.env.SIM_TOKEN_ADDRESS = await deploy(TestUSDCAbi, TestUSDCBytecode);
   const mint = await wallet.writeContract({ account: deployer, chain: hskChain(), address: process.env.SIM_TOKEN_ADDRESS as Hex, abi: TestUSDCAbi, functionName: "mint", args: [accountFromEnv("PAYER_KEY").address, 50_000_000n] });
   await publicClient().waitForTransactionReceipt({ hash: mint });
@@ -63,7 +63,7 @@ before(async () => {
   for (const p of PUBLISHERS) {
     const corpus = loadCorpus(p.slug);
     const account = accountFromEnv(p.keyEnv);
-    await registerSource(account, { sourceId: corpus.sourceId, payTo: account.address, price: p.pricePerCitation, readPrice: p.pricePerRead, root: corpus.root, count: corpus.passages.length, uri: `${PUB}/pub/${p.slug}`, bond });
+    await registerSource(account, { sourceId: corpus.sourceId, payTo: account.address, price: p.pricePerCitation, readPrice: p.pricePerRead, trainPrice: 0n, root: corpus.root, count: corpus.passages.length, uri: `${PUB}/pub/${p.slug}`, bond });
     trusted.push(`${corpus.sourceId}@${account.address}`);
   }
   process.env.TRUSTED_SOURCES = trusted.join(",");
@@ -344,13 +344,13 @@ test("claims: filed by an audit, one open at a time, accepted at the stored pric
   const again = ((await withEnv(op, () => agent.auditAnswer(a.id, { claim: true }))) as any[]).find((r) => r.slug === charge.slug)!;
   assert.equal(again.claim?.open, claimId);
   const pubKey = chain.accountFromEnv(PUBLISHERS.find((p) => p.slug === charge.slug)!.keyEnv);
-  await assert.rejects(() => ledger.fileClaim(pubKey, { sourceId: charge.sourceId, payer: a.payer, answerId: a.id, indexes: [filed.indexes[0]!], evidenceUri: "x", payerSig: a.signature! }));
+  await assert.rejects(() => ledger.fileClaim(pubKey, { sourceId: charge.sourceId, payer: a.payer, answerId: a.id, indexes: [filed.indexes[0]!], evidenceUri: "x", evidenceHash: `0x${"00".repeat(32)}`, payerSig: a.signature! }));
   // a claim needs the payer's signature over the answer id
   const other = chain.accountFromEnv("DEPLOYER_KEY");
   const { signAnswerId } = await import("../src/shared/answer-id.ts");
-  await assert.rejects(() => ledger.fileClaim(pubKey, { sourceId: charge.sourceId, payer: a.payer, answerId: `0x${"ab".repeat(32)}`, indexes: [0], evidenceUri: "x", payerSig: a.signature! }), "a signature over another answer");
+  await assert.rejects(() => ledger.fileClaim(pubKey, { sourceId: charge.sourceId, payer: a.payer, answerId: `0x${"ab".repeat(32)}`, indexes: [0], evidenceUri: "x", evidenceHash: `0x${"00".repeat(32)}`, payerSig: a.signature! }), "a signature over another answer");
   const forged = await signAnswerId(other, a.id);
-  await assert.rejects(() => ledger.fileClaim(pubKey, { sourceId: charge.sourceId, payer: a.payer, answerId: a.id, indexes: [0], evidenceUri: "x", payerSig: forged }), "signed by someone else");
+  await assert.rejects(() => ledger.fileClaim(pubKey, { sourceId: charge.sourceId, payer: a.payer, answerId: a.id, indexes: [0], evidenceUri: "x", evidenceHash: `0x${"00".repeat(32)}`, payerSig: forged }), "signed by someone else");
 
   // accept: recorded at the stored price, and the queued entries it covers are dropped
   await server.flushFor(charge.sourceId); // accepting flushes the source's queue first; done here so the tab difference is the claim alone
@@ -370,7 +370,7 @@ test("claims: filed by an audit, one open at a time, accepted at the stored pric
   await server.flushFor(bc.sourceId);
   assert.ok(agent.getAnswer(b.id)!.charges.find((c) => c.sourceId === bc.sourceId)!.batch);
   const bKey = chain.accountFromEnv(PUBLISHERS.find((p) => p.slug === bc.slug)!.keyEnv);
-  const filedB = await ledger.fileClaim(bKey, { sourceId: bc.sourceId, payer: b.payer, answerId: b.id, indexes: [bc.indexes[0]!], evidenceUri: "x", payerSig: b.signature! });
+  const filedB = await ledger.fileClaim(bKey, { sourceId: bc.sourceId, payer: b.payer, answerId: b.id, indexes: [bc.indexes[0]!], evidenceUri: "x", evidenceHash: `0x${"00".repeat(32)}`, payerSig: b.signature! });
   await assert.rejects(() => claims.acceptClaimFor(filedB.claimId), /already recorded in a batch/);
   const refuted = await claims.refuteClaimFor(filedB.claimId);
   assert.match(refuted.reason, /batch/);
@@ -380,10 +380,13 @@ test("claims: filed by an audit, one open at a time, accepted at the stored pric
   assert.equal(bAudit.ok, true);
   assert.equal(bAudit.claim, undefined);
 
-  // refuting with a reason of one's own
+  // once a claim for (payer, answer, source) was refuted, no new claim for that triple can be filed (design 005, review change 4)
   const corpus = (await import("../src/shared/corpus.ts")).loadCorpus(bc.slug);
   const unused = corpus.passages.find((p) => !bc.indexes.includes(p.index))!.index;
-  const filedC = await ledger.fileClaim(bKey, { sourceId: bc.sourceId, payer: b.payer, answerId: b.id, indexes: [unused], evidenceUri: "x", payerSig: b.signature! });
+  await assert.rejects(() => ledger.fileClaim(bKey, { sourceId: bc.sourceId, payer: b.payer, answerId: b.id, indexes: [unused], evidenceUri: "x", evidenceHash: `0x${"00".repeat(32)}`, payerSig: b.signature! }), /ClaimClosed/);
+  // refuting with a reason of one's own, on another answer
+  const c2 = await withEnv({ PAYER_RECORD_MODE: "batch" }, () => agent.ask("최소공배수를 누적하는 변수는 어떤 자료형이 안전한가요?"));
+  const filedC = await ledger.fileClaim(bKey, { sourceId: bc.sourceId, payer: c2.payer, answerId: c2.id, indexes: [unused], evidenceUri: "x", evidenceHash: `0x${"00".repeat(32)}`, payerSig: c2.signature! });
   await assert.rejects(() => claims.refuteClaimFor(filedC.claimId, "   "), /reason is required/);
   assert.equal((await claims.refuteClaimFor(filedC.claimId, "the answer does not use this passage")).reason, "the answer does not use this passage");
   const listed = await claims.listClaims();

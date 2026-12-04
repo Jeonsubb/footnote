@@ -17,20 +17,22 @@ for (const p of PUBLISHERS) {
     continue;
   }
   const corpus = loadCorpus(p.slug);
-  for (const [what, v] of [["price", p.pricePerCitation], ["read price", p.pricePerRead]] as const) if (v % 10_000n !== 0n) throw new Error(`${p.slug}: ${what} must be a whole number of cents, so every tab is an amount the gateway can charge`);
+  for (const [what, v] of [["price", p.pricePerCitation], ["read price", p.pricePerRead], ["training price", (p as { pricePerTrain?: bigint }).pricePerTrain ?? 0n]] as const) if (v % 10_000n !== 0n) throw new Error(`${p.slug}: ${what} must be a whole number of cents, so every tab is an amount the gateway can charge`);
   const account = accountFromEnv(p.keyEnv);
   const uri = `${publicBase}/pub/${p.slug}`;
   const onChain = await getSource(corpus.sourceId);
-  const args = { sourceId: corpus.sourceId, payTo: account.address, price: p.pricePerCitation, readPrice: p.pricePerRead, root: corpus.root, count: corpus.passages.length, uri };
+  const trainPrice = (p as { pricePerTrain?: bigint }).pricePerTrain ?? 0n;
+  const args = { sourceId: corpus.sourceId, payTo: account.address, price: p.pricePerCitation, readPrice: p.pricePerRead, trainPrice, root: corpus.root, count: corpus.passages.length, uri };
   if (onChain && onChain.owner.toLowerCase() !== account.address.toLowerCase()) throw new Error(`${p.slug}: the source id is registered by ${onChain.owner}, not by this publisher's key`);
   if (!onChain) {
     const tx = await registerSource(account, { ...args, bond });
     console.log(`registered ${p.slug}  passages ${corpus.passages.length}  price ${p.pricePerCitation}  read ${p.pricePerRead}  bond ${bond}  tx ${tx}`);
-  } else if (onChain.contentRoot !== corpus.root || onChain.pricePerCitation !== p.pricePerCitation || onChain.pricePerRead !== p.pricePerRead || onChain.uri !== uri || onChain.payTo !== account.address || !onChain.active) {
+  } else if (onChain.contentRoot !== corpus.root || onChain.pricePerCitation !== p.pricePerCitation || onChain.pricePerRead !== p.pricePerRead || onChain.pricePerTrain !== trainPrice || onChain.uri !== uri || onChain.payTo !== account.address || !onChain.active) {
     const tx = await updateSource(account, { ...args, active: true });
     console.log(`updated ${p.slug}  passages ${corpus.passages.length}  price ${p.pricePerCitation}  read ${p.pricePerRead}  tx ${tx}`);
   } else console.log(`unchanged ${p.slug}  passages ${corpus.passages.length}  version ${onChain.version}`);
-  written.push({ slug: p.slug, sourceId: corpus.sourceId, owner: account.address, payTo: account.address });
+  // an open-registration publisher is registered but never written into the trust list
+  if (!p.open) written.push({ slug: p.slug, sourceId: corpus.sourceId, owner: account.address, payTo: account.address });
 }
 mkdirSync(paths.deployments, { recursive: true });
 const file = resolve(paths.deployments, `sources-${settings.chainId()}.json`);

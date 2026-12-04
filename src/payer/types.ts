@@ -16,11 +16,15 @@ export interface Candidate {
   pricePerCitation: bigint;
   kind?: PassageKind; // text when absent
   loc?: string;
+  /** From an open (not yet admitted) source found by discovery: unvetted, identified by its proven origin (design 005, D). */
+  open?: boolean;
+  origin?: string;
 }
 
 export interface DraftSentence {
   text: string;
-  cites: { pid: string; quote: string }[];
+  /** In a published answer each citation also names its passage (source id, index), inside the signed answer id. */
+  cites: { pid: string; quote: string; sourceId?: Hex; index?: number }[];
 }
 
 export interface Draft {
@@ -42,6 +46,8 @@ export interface CheckedCitation {
   sentence: number; // index into the answer's sentences
   kind?: PassageKind; // absent on answers written before content kinds
   loc?: string;
+  open?: boolean; // the source was an open, unvetted one
+  origin?: string;
   proofOk: boolean; // passage is in the content root registered on-chain
   quoteOk: boolean; // quote appears verbatim in the passage
   supportOk: boolean; // the passage supports the sentence
@@ -61,10 +67,10 @@ export interface SourceCharge {
   recordTx?: Hex;
   error?: string;
   /** How it is recorded: one transaction for this answer, or queued and written in a batch (design 004, A3). */
-  mode?: "each" | "batch" | "claim";
+  mode?: "each" | "batch" | "claim" | "ruling";
   queued?: boolean; // waiting in the batch queue
   batch?: { id: number; tx: Hex; root: Hex }; // the batch that recorded it
-  claimId?: number; // recorded by accepting a publisher's claim
+  claimId?: number; // recorded by accepting a publisher's claim, or by the arbiter upholding it (mode "ruling")
 }
 
 /** One signed receipt: which passages the payer asked a publisher for. The publisher holds the signature. */
@@ -122,6 +128,8 @@ export interface AnswerRecord {
   payer: Hex;
   /** The payer's signature over the answer id (design 004, review change 1). Absent on answers written before it. */
   signature?: Hex;
+  /** Open (unvetted) sources that received this question, identified by their proven origin (design 005, decision 10). */
+  openSources?: { sourceId: Hex; origin: string; name: string }[];
   /** Passages read from publishers that charge for reading, queued for the reads record. */
   reads?: { slug: string; publisher: string; sourceId: Hex; passages: number; readPrice: bigint; amount: bigint; receipt: Hex; tx?: Hex }[];
 }

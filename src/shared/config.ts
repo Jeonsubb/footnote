@@ -62,18 +62,23 @@ export interface PublisherConfig {
   keyEnv: string; // name of the env var that holds this publisher's key
   pricePerCitation: bigint; // token base units (6 decimals)
   pricePerRead: bigint; // per passage served against a receipt; 0 means reads are free
+  /** Per passage ingested for training against a usage-1 receipt (design 005, A2); 0 means not licensed for training. Only owners who opted in set it. */
+  pricePerTrain: bigint;
   note?: string;
+  /** Registered with a bond but never put on the agent's trust list: found only through open discovery (design 005, D). */
+  open?: boolean;
 }
 
 /** Demo publishers. Each one is a separate agent with its own wallet and price. */
 export const PUBLISHERS: PublisherConfig[] = [
-  { slug: "jeonsubb-blog", name: "전섭의 블로그 (jeonsubb.com)", keyEnv: "PUB1_KEY", pricePerCitation: 20_000n, pricePerRead: 0n },
-  { slug: "algo-notes", name: "알고리즘 노트 (sample publisher)", keyEnv: "PUB2_KEY", pricePerCitation: 10_000n, pricePerRead: 0n, note: "sample text written for this demo" },
-  { slug: "cpp-pitfalls", name: "C++ 실수 모음 (sample publisher)", keyEnv: "PUB3_KEY", pricePerCitation: 20_000n, pricePerRead: 0n, note: "sample text written for this demo" },
+  { slug: "jeonsubb-blog", name: "전섭의 블로그 (jeonsubb.com)", keyEnv: "PUB1_KEY", pricePerCitation: 20_000n, pricePerRead: 0n, pricePerTrain: 0n },
+  { slug: "algo-notes", name: "알고리즘 노트 (sample publisher)", keyEnv: "PUB2_KEY", pricePerCitation: 10_000n, pricePerRead: 0n, pricePerTrain: 20_000n, note: "sample text written for this demo" },
+  { slug: "cpp-pitfalls", name: "C++ 실수 모음 (sample publisher)", keyEnv: "PUB3_KEY", pricePerCitation: 20_000n, pricePerRead: 0n, pricePerTrain: 0n, note: "sample text written for this demo" },
   // other kinds of content (design 004 B): a lecture transcript, code, and a computed table
-  { slug: "algo-lecture", name: "알고리즘 강의 (sample publisher)", keyEnv: "PUB4_KEY", pricePerCitation: 20_000n, pricePerRead: 0n, note: "sample lecture transcript written for this demo" },
-  { slug: "cpp-snippets", name: "C++ 코드 조각 (sample publisher)", keyEnv: "PUB5_KEY", pricePerCitation: 10_000n, pricePerRead: 0n, note: "sample code written for this demo" },
-  { slug: "euclid-steps", name: "유클리드 반복 횟수 표 (sample publisher)", keyEnv: "PUB6_KEY", pricePerCitation: 10_000n, pricePerRead: 10_000n, note: "sample table computed for this demo" },
+  { slug: "algo-lecture", name: "알고리즘 강의 (sample publisher)", keyEnv: "PUB4_KEY", pricePerCitation: 20_000n, pricePerRead: 0n, pricePerTrain: 20_000n, note: "sample lecture transcript written for this demo" },
+  { slug: "cpp-snippets", name: "C++ 코드 조각 (sample publisher)", keyEnv: "PUB5_KEY", pricePerCitation: 10_000n, pricePerRead: 0n, pricePerTrain: 0n, note: "sample code written for this demo" },
+  { slug: "euclid-steps", name: "유클리드 반복 횟수 표 (sample publisher)", keyEnv: "PUB6_KEY", pricePerCitation: 10_000n, pricePerRead: 10_000n, pricePerTrain: 0n, note: "sample table computed for this demo" },
+  { slug: "open-sample", name: "모듈러 노트 (open registration sample)", keyEnv: "PUB7_KEY", pricePerCitation: 10_000n, pricePerRead: 0n, pricePerTrain: 0n, note: "sample text written for this demo; not on the trust list", open: true },
 ];
 
 export const settings = {

@@ -8,16 +8,18 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { getAddress, type Hex } from "viem";
 import { withLedgerLock } from "../chain/lock.ts";
-import { findSettlement, getSettlement, getSource, hspPaymentUsed, reportPayment, tabOf, trustedPayees } from "../chain/ledger.ts";
+import { findSettlement, getSettlement, getSource, hspPaymentUsed, reportPayment, tabOf } from "../chain/ledger.ts";
+import { admittedSources, configuredTrustList, ownerMatches } from "../shared/trust.ts";
 import { authorizationUsed, chainReader, findAuthorizationTx, tokenBalance, transferIn } from "../chain/readers.ts";
 import { GatewayShapeError, HspClient, usdToUnits, type ChainToken, type Handoff, type TypedData } from "../hsp/client.ts";
 import { McpError } from "../hsp/mcp.ts";
 import { envOpt, paths, settings } from "../shared/config.ts";
+import { isProduction } from "../shared/production.ts";
 import { HttpError } from "../shared/http.ts";
 import { invoiceRequestMessage } from "../shared/invoice.ts";
 import { operatorCode } from "../shared/operator.ts";
 import { JsonStore, reviver } from "../shared/store.ts";
-import { discoverPublishers, fetchJson, payerAccount, payerAddress, type PublisherRef } from "./agent.ts";
+import { discoverPublishers, payerAccount, payerAddress, pubPost, type PublisherRef } from "./agent.ts";
 import { assertSafeToSign } from "./safety.ts";
 
 export { assertSafeToSign };
@@ -200,12 +202,44 @@ function assertPolicy(amount: bigint, excludeId?: string): void {
 }
 
 /** The code over merchant name, payer and every trusted recipient, from what is on the ledger right now. */
-export async function currentOperatorCode(): Promise<string> {
-  return operatorCode(settings.merchantName(), payerAddress(), await trustedPayees());
+/**
+ * Payees of the configured trust list only (design 005, decision 11): admitting an open source does not change this
+ * code, so it never stops payments to everyone else. A source held by another owner than the list pins has no payee.
+ */
+async function configuredPayees(): Promise<{ sourceId: Hex; payTo?: Hex }[]> {
+  const out: { sourceId: Hex; payTo?: Hex }[] = [];
+  for (const t of configuredTrustList()) {
+    const src = await getSource(t.sourceId);
+    out.push({ sourceId: t.sourceId, payTo: src && ownerMatches(t, src.owner) ? src.payTo : undefined });
+  }
+  return out;
 }
 
-async function assertOperatorConfirmed(): Promise<void> {
+export async function currentOperatorCode(): Promise<string> {
+  return operatorCode(settings.merchantName(), payerAddress(), await configuredPayees());
+}
+
+/** The confirmation code for one admitted payee: merchant name, payer and that payee (what the operator's admit confirmed). */
+export const payeeCode = (sourceId: Hex, payTo: Hex): string => operatorCode(settings.merchantName(), payerAddress(), [{ sourceId, payTo }]);
+
+/**
+ * An admitted source is paid only while the payee the operator admitted is the one on the ledger: same owner, same payTo,
+ * same code. A change stops payments to that source alone, until the operator admits it again.
+ */
+async function assertAdmittedPayee(sourceId: Hex): Promise<void> {
+  const a = admittedSources().find((x) => x.sourceId.toLowerCase() === sourceId.toLowerCase());
+  if (!a) return;
+  if (configuredTrustList().some((t) => t.sourceId.toLowerCase() === sourceId.toLowerCase())) return; // configured: the global code covers it
+  const src = await getSource(sourceId);
+  if (!src || getAddress(src.owner) !== getAddress(a.owner) || getAddress(src.payTo) !== getAddress(a.payTo) || payeeCode(sourceId, src.payTo) !== a.code)
+    throw new HttpError(409, "this admitted source's owner or payout address changed since the operator admitted it; admit it again before paying it");
+}
+
+async function assertOperatorConfirmed(sourceId?: Hex): Promise<void> {
+  if (sourceId) await assertAdmittedPayee(sourceId);
   if (settings.hspMode() !== "real") return;
+  // an admitted source is confirmed by its own admission, not by the code over the configured list
+  if (sourceId && admittedSources().some((x) => x.sourceId.toLowerCase() === sourceId.toLowerCase()) && !configuredTrustList().some((t) => t.sourceId.toLowerCase() === sourceId.toLowerCase())) return;
   if (settings.operatorConfirmed() !== (await currentOperatorCode())) throw new HttpError(403, "the operator has not confirmed the merchant name, payer and recipients currently on the ledger (see the operator page)");
 }
 
@@ -268,14 +302,15 @@ export function prepareSettlement(sourceId: Hex, opts: { flushed?: boolean } = {
       move(r.id, ["review"], "expired", { note: "quote no longer usable" });
     }
 
-    await assertOperatorConfirmed();
+    await assertOperatorConfirmed(pub.sourceId);
     assertPolicy(amount);
 
     // 1. the receiving agent states its terms as an HSP order
     const requestInvoice = async (fresh: boolean) => {
       const issuedAt = nextIssuedAt();
       const signature = await payerAccount().signMessage({ message: invoiceRequestMessage(pub.sourceId, payer, issuedAt, fresh) });
-      return fetchJson<InvoiceReply>(`${pub.base}/invoice`, { method: "POST", body: JSON.stringify({ payer, issuedAt, signature, fresh }) });
+      // an admitted source is reached only through the safe fetcher (code review H4)
+      return pubPost<InvoiceReply>(pub, "/invoice", { payer, issuedAt, signature, fresh });
     };
     // an order that was already paid, or already has a signature out, must never be quoted again
     const spent = async (id: string) => (await hspPaymentUsed(payer, pub.sourceId, id)) || intents.get().list.some((i) => i.paymentRequestId === id && i.state !== "review" && i.state !== "expired");
@@ -306,6 +341,11 @@ export function prepareSettlement(sourceId: Hex, opts: { flushed?: boolean } = {
     const token = tokens.find((t) => t.chainId === method.chainId && getAddress(t.address) === getAddress(method.contract));
     if (!token) throw new HttpError(502, "order uses a token the gateway's chain config does not list");
     if (token.protocol !== "eip3009") throw new HttpError(502, `token ${token.symbol} uses ${token.protocol}; only eip3009 tokens are supported`);
+    // with real money the token must be the USDC the operator pinned for that chain, whatever the gateway lists (code review M10)
+    if (isProduction()) {
+      const pinned = envOpt(`HSP_USDC_${token.chainId}`);
+      if (!pinned || getAddress(pinned) !== getAddress(token.address)) throw new HttpError(502, `the order's token ${token.address} is not the USDC pinned for chain ${token.chainId}`);
+    }
     if (token.decimals !== 6) throw new HttpError(502, `token ${token.symbol} has ${token.decimals} decimals; only 6-decimal dollar tokens are supported`);
     checks.push({ label: "Token is listed by the gateway", ok: true, detail: `${token.symbol} on ${token.network}` });
 
@@ -394,7 +434,7 @@ export function approveIntent(id: string): Promise<PaymentIntent> {
     if (siblings.some(isBlocking)) throw new HttpError(409, "another payment to this publisher is in progress");
     for (const r of siblings.filter((x) => x.state === "review")) move(r.id, ["review"], "expired", { note: "superseded by another approval" });
     assertPolicy(i.tokenTotalRaw, id);
-    await assertOperatorConfirmed();
+    await assertOperatorConfirmed(i.sourceId);
     if (await hspPaymentUsed(i.payer, i.sourceId, i.paymentRequestId)) {
       move(id, ["review"], "expired", { note: "this order is already reported as paid on the ledger" });
       throw new HttpError(409, "this order is already reported as paid; prepare the payment again", { intentId: id });
@@ -626,7 +666,7 @@ export function advanceIntent(id: string): Promise<PaymentIntent> {
           return getIntent(id);
         }
         patch(id, { publisherAskedAt: new Date().toISOString() });
-        const d = await fetchJson<{ outcome: string; tx?: Hex; reason?: string }>(`${pub.base}/confirm`, { method: "POST", body: JSON.stringify({ settlementId: i.settlementId }) }).catch((e) => ({ outcome: "pending", reason: brief(e, "publisher did not answer"), tx: undefined }));
+        const d = await pubPost<{ outcome: string; tx?: Hex; reason?: string }>(pub, "/confirm", { settlementId: i.settlementId }).catch((e) => ({ outcome: "pending", reason: brief(e, "publisher did not answer"), tx: undefined }));
         if (d.outcome === "confirmed") return move(id, ["reported"], "confirmed", { confirmTx: d.tx, note: undefined });
         if (d.outcome === "rejected") return move(id, ["reported"], "disputed", { confirmTx: d.tx, disputeKind: "publisher", note: `publisher rejected: ${d.reason ?? ""}` });
         patch(id, { note: `publisher: ${d.reason ?? "pending"}` });

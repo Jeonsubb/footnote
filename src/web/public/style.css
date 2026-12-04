@@ -366,3 +366,18 @@ pre.quote.code { font-family: "Geist Mono", ui-monospace, monospace; font-size: 
 ul.plainlist { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 6px; font-size: 0.9rem; }
 tr.reads td { color: var(--body); }
 @media (max-width: 720px) { .stats.stats4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+.real-money { background: #7a1f1f; color: #fff; text-align: center; font-size: 0.85rem; font-weight: 600; padding: 6px 12px; letter-spacing: 0.01em; }
+
+/* design 005: unvetted sources, claim timeline, open sources, training */
+.unvetted { margin: 4px 0 2px; font-size: 0.74rem; color: var(--warn); }
+.unvetted .small { color: var(--sub); }
+.open-note { font-size: 0.86rem; color: var(--sub); border-left: 2px solid var(--warn); padding: 2px 0 2px 12px; margin: 14px 0; }
+.timeline { margin-top: 4px; color: var(--sub); }
+td.actions { white-space: nowrap; text-align: right; }
+ul.reasons { margin: 6px 0 0; padding-left: 16px; font-size: 0.78rem; color: var(--sub); }
+ul.reasons li { margin: 2px 0; }
+table.open-sources td { vertical-align: top; }
+.stats.stats5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+@media (max-width: 720px) { .stats.stats5 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.pub-extra { margin: -6px 0 12px; }

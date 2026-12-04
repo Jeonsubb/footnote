@@ -13,3 +13,4 @@ implementation a fresh session reviews the code against the design, and that rep
 | [002 Signed access receipts](002-access-receipts.md) | implemented | [design](reviews/002-round1.md), [code](reviews/002-code-review.md) |
 | [003 After the first real payment](003-after-first-real-payment.md) | implemented | [code](reviews/003-code-review.md), [code, publishing rule](reviews/003-publish-review.md) |
 | [004 Beyond the demo: adoption, measurement, cost, openness, other content](004-beyond-the-demo.md) | implemented; runs beside v1 at /v2/ | [design](reviews/004-round1.md), [gas](reviews/004-gas.md) |
+| [005 Open discovery, a claim arbiter, training licences, production readiness](005-open-arbiter-training-production.md) | implemented; runs at /v3/ | [design](reviews/005-round1.md), [code](reviews/005-code-review.md), [gas](reviews/005-gas.md) |

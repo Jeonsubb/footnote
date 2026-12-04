@@ -1,0 +1,6 @@
+{
+  "name": "모듈러 노트 (open registration sample)",
+  "site": "http://43.200.46.88",
+  "note": "Sample publisher written for this demo. It registered on the ledger with a bond and is not on the agent's trust list; the agent finds it through open discovery and the ownership file at the site's root.",
+  "docs": { "modular": { "title": "모듈러 연산 메모", "url": "http://43.200.46.88/v3/pub/open-sample/terms" } }
+}

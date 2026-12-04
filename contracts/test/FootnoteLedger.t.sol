@@ -24,7 +24,7 @@ contract FootnoteLedgerTest is Test {
     uint256 constant BOND = 0.01 ether;
 
     function setUp() public {
-        ledger = new FootnoteLedger(BOND);
+        ledger = new FootnoteLedger(BOND, address(0), 0, 0);
         vm.deal(publisher, 10 ether);
         for (uint32 i = 0; i < 4; i++) {
             textHashes[i] = keccak256(abi.encodePacked("passage ", i));
@@ -32,7 +32,7 @@ contract FootnoteLedgerTest is Test {
         }
         root = _pair(_pair(leaves[0], leaves[1]), _pair(leaves[2], leaves[3]));
         vm.prank(publisher);
-        ledger.registerSource{value: BOND}(SRC, payTo, 10_000, 5_000, root, 4, "https://blog.example/terms.json");
+        ledger.registerSource{value: BOND}(SRC, payTo, 10_000, 5_000, 0, root, 4, "https://blog.example/terms.json");
     }
 
     function _proof(uint32 i) internal view returns (bytes32[] memory p) {
@@ -67,7 +67,7 @@ contract FootnoteLedgerTest is Test {
 
     function test_register_twice_reverts() public {
         vm.expectRevert(FootnoteLedger.SourceExists.selector);
-        ledger.registerSource{value: BOND}(SRC, payTo, 1, 0, root, 4, "");
+        ledger.registerSource{value: BOND}(SRC, payTo, 1, 0, 0, root, 4, "");
     }
 
     function test_record_counts_proven_citations() public {
@@ -164,7 +164,7 @@ contract FootnoteLedgerTest is Test {
     function test_update_root_bumps_version_and_old_proofs_fail() public {
         bytes32 newRoot = keccak256("new content");
         vm.prank(publisher);
-        ledger.updateSource(SRC, payTo, 25_000, 5_000, newRoot, 4, true, "");
+        ledger.updateSource(SRC, payTo, 25_000, 5_000, 0, newRoot, 4, true, "");
         assertEq(ledger.getSource(SRC).version, 2);
         FootnoteLedger.Citation[] memory cs = new FootnoteLedger.Citation[](1);
         cs[0] = FootnoteLedger.Citation(0, textHashes[0], _proof(0));
@@ -178,7 +178,7 @@ contract FootnoteLedgerTest is Test {
 
     function test_price_raised_before_the_record_lands_reverts() public {
         vm.prank(publisher);
-        ledger.updateSource(SRC, payTo, 1_000_000, 5_000, root, 4, true, ""); // same content, 100x the price
+        ledger.updateSource(SRC, payTo, 1_000_000, 5_000, 0, root, 4, true, ""); // same content, 100x the price
         FootnoteLedger.Citation[] memory cs = new FootnoteLedger.Citation[](1);
         cs[0] = FootnoteLedger.Citation(0, textHashes[0], _proof(0));
         vm.prank(payer);
@@ -225,7 +225,7 @@ contract FootnoteLedgerTest is Test {
 
     function test_inactive_source_cannot_be_cited() public {
         vm.prank(publisher);
-        ledger.updateSource(SRC, payTo, 10_000, 5_000, root, 4, false, "");
+        ledger.updateSource(SRC, payTo, 10_000, 5_000, 0, root, 4, false, "");
         FootnoteLedger.Citation[] memory cs = new FootnoteLedger.Citation[](1);
         cs[0] = FootnoteLedger.Citation(0, textHashes[0], _proof(0));
         vm.prank(payer);

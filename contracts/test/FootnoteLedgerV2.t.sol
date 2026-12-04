@@ -28,7 +28,7 @@ contract FootnoteLedgerV2Test is Test {
     function setUp() public {
         (payer, payerKey) = makeAddrAndKey("payer");
         (stranger, strangerKey) = makeAddrAndKey("stranger");
-        ledger = new FootnoteLedger(BOND);
+        ledger = new FootnoteLedger(BOND, address(0), 0, 0);
         vm.deal(publisher, 10 ether);
         for (uint32 i = 0; i < 4; i++) {
             textHashes[i] = keccak256(abi.encodePacked("passage ", i));
@@ -36,8 +36,8 @@ contract FootnoteLedgerV2Test is Test {
         }
         root = _pair(_pair(leaves[0], leaves[1]), _pair(leaves[2], leaves[3]));
         vm.startPrank(publisher);
-        ledger.registerSource{value: BOND}(SRC, payTo, 10_000, 5_000, root, 4, "https://blog.example/pub");
-        ledger.registerSource{value: BOND}(FREE, payTo, 10_000, 0, root, 4, "https://free.example/pub");
+        ledger.registerSource{value: BOND}(SRC, payTo, 10_000, 5_000, 0, root, 4, "https://blog.example/pub");
+        ledger.registerSource{value: BOND}(FREE, payTo, 10_000, 0, 0, root, 4, "https://free.example/pub");
         vm.stopPrank();
     }
 
@@ -71,10 +71,10 @@ contract FootnoteLedgerV2Test is Test {
     function test_register_needs_the_minimum_bond() public {
         vm.prank(publisher);
         vm.expectRevert(FootnoteLedger.BondTooSmall.selector);
-        ledger.registerSource{value: BOND - 1}(keccak256("x"), payTo, 1, 0, root, 4, "");
+        ledger.registerSource{value: BOND - 1}(keccak256("x"), payTo, 1, 0, 0, root, 4, "");
         assertEq(ledger.minBond(), BOND);
         vm.prank(publisher);
-        ledger.registerSource{value: BOND * 3}(keccak256("x"), payTo, 1, 0, root, 4, ""); // more is kept as bond
+        ledger.registerSource{value: BOND * 3}(keccak256("x"), payTo, 1, 0, 0, root, 4, ""); // more is kept as bond
         assertEq(ledger.getSource(keccak256("x")).bond, BOND * 3);
     }
 
@@ -98,7 +98,7 @@ contract FootnoteLedgerV2Test is Test {
         vm.expectRevert(FootnoteLedger.BondLocked.selector);
         ledger.withdrawBond(SRC);
 
-        vm.warp(block.timestamp + 7 days);
+        vm.warp(vm.getBlockTimestamp() + 7 days);
         vm.prank(stranger);
         vm.expectRevert(FootnoteLedger.NotSourceOwner.selector);
         ledger.withdrawBond(SRC);
@@ -120,7 +120,7 @@ contract FootnoteLedgerV2Test is Test {
         vm.startPrank(publisher);
         ledger.retireSource(SRC);
         vm.expectRevert(FootnoteLedger.Retired.selector);
-        ledger.updateSource(SRC, payTo, 10_000, 5_000, root, 4, true, "");
+        ledger.updateSource(SRC, payTo, 10_000, 5_000, 0, root, 4, true, "");
         vm.expectRevert(FootnoteLedger.Retired.selector);
         ledger.retireSource(SRC);
         vm.stopPrank();
@@ -244,7 +244,7 @@ contract FootnoteLedgerV2Test is Test {
 
     function test_read_price_raised_before_the_record_lands_reverts() public {
         vm.prank(publisher);
-        ledger.updateSource(SRC, payTo, 10_000, 500_000, root, 4, true, "");
+        ledger.updateSource(SRC, payTo, 10_000, 500_000, 0, root, 4, true, "");
         vm.prank(payer);
         vm.expectRevert(FootnoteLedger.TermsChanged.selector);
         ledger.recordReads(SRC, keccak256("receipts-1"), 6, 5_000, 1, "https://payer.example/api/reads/1");
@@ -261,7 +261,7 @@ contract FootnoteLedgerV2Test is Test {
     function _file(address by, bytes32 answerId, uint32[] memory indexes) internal returns (uint256) {
         bytes memory sig = _sig(payerKey, answerId);
         vm.prank(by);
-        return ledger.fileClaim(SRC, payer, answerId, indexes, "https://blog.example/audit", sig);
+        return ledger.fileClaim(SRC, payer, answerId, indexes, "https://blog.example/audit", bytes32(0), sig);
     }
 
     function test_answer_signer_matches_personal_sign() public view {
@@ -275,13 +275,13 @@ contract FootnoteLedgerV2Test is Test {
         bytes memory good = _sig(payerKey, a);
         vm.startPrank(publisher);
         vm.expectRevert(FootnoteLedger.BadSignature.selector); // signed by someone else
-        ledger.fileClaim(SRC, payer, a, _idx(1), "", _sig(strangerKey, a));
+        ledger.fileClaim(SRC, payer, a, _idx(1), "", bytes32(0), _sig(strangerKey, a));
         vm.expectRevert(FootnoteLedger.BadSignature.selector); // the payer's signature, but over another answer
-        ledger.fileClaim(SRC, payer, a, _idx(1), "", _sig(payerKey, keccak256("other")));
+        ledger.fileClaim(SRC, payer, a, _idx(1), "", bytes32(0), _sig(payerKey, keccak256("other")));
         vm.expectRevert(FootnoteLedger.BadSignature.selector); // a good signature for a different payer
-        ledger.fileClaim(SRC, stranger, a, _idx(1), "", good);
+        ledger.fileClaim(SRC, stranger, a, _idx(1), "", bytes32(0), good);
         vm.expectRevert(FootnoteLedger.BadSignature.selector); // wrong length
-        ledger.fileClaim(SRC, payer, a, _idx(1), "", bytes.concat(good, hex"00"));
+        ledger.fileClaim(SRC, payer, a, _idx(1), "", bytes32(0), bytes.concat(good, hex"00"));
 
         // the malleable twin (n - s, flipped v) recovers the same key but is refused
         (bytes32 r, bytes32 s_, uint8 v) = (bytes32(0), bytes32(0), uint8(0));
@@ -294,12 +294,12 @@ contract FootnoteLedgerV2Test is Test {
         bytes memory twin = abi.encodePacked(r, bytes32(n - uint256(s_)), v == 27 ? uint8(28) : uint8(27));
         assertEq(ecrecover(keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", a)), v == 27 ? 28 : 27, r, bytes32(n - uint256(s_))), payer);
         vm.expectRevert(FootnoteLedger.BadSignature.selector);
-        ledger.fileClaim(SRC, payer, a, _idx(1), "", twin);
+        ledger.fileClaim(SRC, payer, a, _idx(1), "", bytes32(0), twin);
         // v must be 27 or 28
         vm.expectRevert(FootnoteLedger.BadSignature.selector);
-        ledger.fileClaim(SRC, payer, a, _idx(1), "", abi.encodePacked(r, s_, uint8(v - 27)));
+        ledger.fileClaim(SRC, payer, a, _idx(1), "", bytes32(0), abi.encodePacked(r, s_, uint8(v - 27)));
 
-        uint256 id = ledger.fileClaim(SRC, payer, a, _idx(1), "", good);
+        uint256 id = ledger.fileClaim(SRC, payer, a, _idx(1), "", bytes32(0), good);
         vm.stopPrank();
         assertEq(ledger.getClaim(id).payer, payer);
     }
@@ -309,26 +309,29 @@ contract FootnoteLedgerV2Test is Test {
         bytes memory sig = _sig(payerKey, a);
         vm.prank(stranger);
         vm.expectRevert(FootnoteLedger.NotSourceOwner.selector);
-        ledger.fileClaim(SRC, payer, a, _idx(1), "", sig);
+        ledger.fileClaim(SRC, payer, a, _idx(1), "", bytes32(0), sig);
         vm.startPrank(payTo);
         vm.expectRevert(FootnoteLedger.BadInput.selector);
-        ledger.fileClaim(SRC, payer, a, _idx(1, 1), "", sig); // duplicate
+        ledger.fileClaim(SRC, payer, a, _idx(1, 1), "", bytes32(0), sig); // duplicate
         vm.expectRevert(FootnoteLedger.BadInput.selector);
-        ledger.fileClaim(SRC, payer, a, _idx(4), "", sig); // out of range
+        ledger.fileClaim(SRC, payer, a, _idx(4), "", bytes32(0), sig); // out of range
         vm.expectRevert(FootnoteLedger.BadInput.selector);
-        ledger.fileClaim(SRC, payer, a, new uint32[](0), "", sig);
+        ledger.fileClaim(SRC, payer, a, new uint32[](0), "", bytes32(0), sig);
         vm.expectRevert(FootnoteLedger.BadInput.selector);
-        ledger.fileClaim(SRC, address(0), a, _idx(1), "", sig);
+        ledger.fileClaim(SRC, address(0), a, _idx(1), "", bytes32(0), sig);
         vm.expectRevert(FootnoteLedger.UnknownSource.selector);
-        ledger.fileClaim(keccak256("nope"), payer, a, _idx(1), "", sig);
+        ledger.fileClaim(keccak256("nope"), payer, a, _idx(1), "", bytes32(0), sig);
         vm.stopPrank();
 
         _recordOne(a, 0);
         vm.prank(payTo);
         vm.expectRevert(abi.encodeWithSelector(FootnoteLedger.AlreadyCited.selector, uint32(0)));
-        ledger.fileClaim(SRC, payer, a, _idx(3, 0), "", sig);
+        ledger.fileClaim(SRC, payer, a, _idx(0, 3), "", bytes32(0), sig);
+        vm.prank(payTo);
+        vm.expectRevert(FootnoteLedger.BadInput.selector);
+        ledger.fileClaim(SRC, payer, a, _idx(3, 1), "", bytes32(0), sig); // v3: strictly ascending
 
-        uint256 id = _file(payTo, a, _idx(3, 1)); // any order, no duplicates
+        uint256 id = _file(payTo, a, _idx(1, 3));
         FootnoteLedger.Claim memory c = ledger.getClaim(id);
         assertEq(c.sourceId, SRC);
         assertEq(c.payer, payer);
@@ -339,7 +342,7 @@ contract FootnoteLedgerV2Test is Test {
         assertEq(c.filedAt, block.timestamp);
         assertEq(uint8(c.status), uint8(FootnoteLedger.ClaimStatus.Open));
         assertEq(c.indexes.length, 2);
-        assertEq(c.indexes[0], 3);
+        assertEq(c.indexes[0], 1);
         assertEq(c.evidenceUri, "https://blog.example/audit");
         assertEq(ledger.claimCount(), 1);
     }
@@ -348,18 +351,18 @@ contract FootnoteLedgerV2Test is Test {
         // a source with 20 passages
         bytes32 big = keccak256("twenty.example");
         vm.prank(publisher);
-        ledger.registerSource{value: BOND}(big, payTo, 10_000, 0, root, 20, "");
+        ledger.registerSource{value: BOND}(big, payTo, 10_000, 0, 0, root, 20, "");
         bytes32 a = keccak256("a");
         uint32[] memory many = new uint32[](17);
         for (uint32 i = 0; i < 17; i++) many[i] = i;
         bytes memory sig = _sig(payerKey, a);
         vm.prank(publisher);
         vm.expectRevert(FootnoteLedger.BadInput.selector);
-        ledger.fileClaim(big, payer, a, many, "", sig);
+        ledger.fileClaim(big, payer, a, many, "", bytes32(0), sig);
         uint32[] memory sixteen = new uint32[](16);
         for (uint32 i = 0; i < 16; i++) sixteen[i] = i;
         vm.prank(publisher);
-        ledger.fileClaim(big, payer, a, sixteen, "", sig);
+        ledger.fileClaim(big, payer, a, sixteen, "", bytes32(0), sig);
     }
 
     function test_one_open_claim_per_payer_answer_and_source() public {
@@ -372,38 +375,44 @@ contract FootnoteLedgerV2Test is Test {
         bytes memory sig = _sig(payerKey, a);
         vm.prank(payTo); // also for the other party of the same source
         vm.expectRevert(abi.encodeWithSelector(FootnoteLedger.ClaimOpen.selector, first));
-        ledger.fileClaim(SRC, payer, a, _idx(2), "", sig);
+        ledger.fileClaim(SRC, payer, a, _idx(2), "", bytes32(0), sig);
 
         // another answer, or another source, is a separate slot
         _file(publisher, keccak256("b"), _idx(2));
         vm.prank(publisher);
-        ledger.fileClaim(FREE, payer, a, _idx(2), "", sig);
+        ledger.fileClaim(FREE, payer, a, _idx(2), "", bytes32(0), sig);
 
-        vm.prank(payer);
-        ledger.refuteClaim(first, "not used");
-        (open,) = ledger.openClaimOf(payer, a, SRC);
-        assertFalse(open);
-        uint256 second = _file(publisher, a, _idx(2)); // after the first is closed, a new one can be filed
         vm.prank(publisher);
-        ledger.withdrawClaim(second);
-        uint256 third = _file(publisher, a, _idx(3));
-        vm.prank(payer);
-        ledger.acceptClaim(third);
+        ledger.withdrawClaim(first);
         (open,) = ledger.openClaimOf(payer, a, SRC);
         assertFalse(open);
+        uint256 second = _file(publisher, a, _idx(2)); // a withdrawn claim does not close the slot
+        vm.prank(payer);
+        ledger.acceptClaim(second);
+        (open,) = ledger.openClaimOf(payer, a, SRC);
+        assertFalse(open);
+        uint256 third = _file(publisher, a, _idx(3)); // nor does an accepted one
+        vm.prank(payer);
+        ledger.refuteClaim(third, "not used");
+        (open,) = ledger.openClaimOf(payer, a, SRC);
+        assertFalse(open);
+        // v3: a refuted claim closes (payer, answer, source) for new claims
+        vm.prank(publisher);
+        vm.expectRevert(FootnoteLedger.ClaimClosed.selector);
+        ledger.fileClaim(SRC, payer, a, _idx(1), "", bytes32(0), sig);
     }
 
     function test_filing_on_a_retired_or_paused_source_reverts() public {
         bytes32 a = keccak256("a");
         bytes memory sig = _sig(payerKey, a);
         vm.startPrank(publisher);
-        ledger.updateSource(SRC, payTo, 10_000, 5_000, root, 4, false, ""); // paused
+        ledger.updateSource(SRC, payTo, 10_000, 5_000, 0, root, 4, false, ""); // paused
         vm.expectRevert(FootnoteLedger.Inactive.selector);
-        ledger.fileClaim(SRC, payer, a, _idx(1), "", sig);
-        ledger.updateSource(SRC, payTo, 10_000, 5_000, root, 4, true, "");
+        ledger.fileClaim(SRC, payer, a, _idx(1), "", bytes32(0), sig);
+        ledger.updateSource(SRC, payTo, 10_000, 5_000, 0, root, 4, true, "");
         ledger.retireSource(SRC);
         vm.expectRevert(FootnoteLedger.Inactive.selector);
-        ledger.fileClaim(SRC, payer, a, _idx(1), "", sig);
+        ledger.fileClaim(SRC, payer, a, _idx(1), "", bytes32(0), sig);
         vm.stopPrank();
     }
 
@@ -439,7 +448,7 @@ contract FootnoteLedgerV2Test is Test {
         bytes memory sig = _sig(payerKey, a);
         vm.prank(publisher);
         vm.expectRevert(abi.encodeWithSelector(FootnoteLedger.AlreadyCited.selector, uint32(1)));
-        ledger.fileClaim(SRC, payer, a, _idx(1), "", sig);
+        ledger.fileClaim(SRC, payer, a, _idx(1), "", bytes32(0), sig);
         FootnoteLedger.Citation[] memory cs = new FootnoteLedger.Citation[](1);
         cs[0] = FootnoteLedger.Citation(3, textHashes[3], _proof(3));
         vm.prank(payer);
@@ -464,7 +473,7 @@ contract FootnoteLedgerV2Test is Test {
         bytes32 a = keccak256("a");
         uint256 id = _file(publisher, a, _idx(1, 2));
         vm.prank(publisher);
-        ledger.updateSource(SRC, payTo, 1_000_000, 5_000, keccak256("other content"), 4, true, ""); // 100x price, new root
+        ledger.updateSource(SRC, payTo, 1_000_000, 5_000, 0, keccak256("other content"), 4, true, ""); // 100x price, new root
         assertEq(ledger.getSource(SRC).version, 2);
         vm.prank(payer);
         uint128 amount = ledger.acceptClaim(id);
@@ -563,7 +572,7 @@ contract FootnoteLedgerV2Test is Test {
         }
         bytes32[][] memory L = _layers(lv);
         vm.prank(publisher);
-        ledger.registerSource{value: BOND}(big, payTo, 10_000, 0, L[L.length - 1][0], 32, "");
+        ledger.registerSource{value: BOND}(big, payTo, 10_000, 0, 0, L[L.length - 1][0], 32, "");
 
         FootnoteLedger.Citation[] memory cs = new FootnoteLedger.Citation[](3);
         cs[0] = FootnoteLedger.Citation(3, th[3], _proofFrom(L, 3));

@@ -11,8 +11,52 @@ const usd = (units) => {
 };
 const plural = (n, word) => `${n} ${word}${Number(n) === 1 ? "" : "s"}`;
 const short = (h) => (h ? `${h.slice(0, 8)}…${h.slice(-6)}` : "");
-const tx = (h) => (h ? `<a class="mono" href="${status.chain.explorer}/tx/${h}" target="_blank" rel="noopener">${short(h)}</a>` : '<span class="small">none</span>');
-const addr = (a) => `<a class="mono" href="${status.chain.explorer}/address/${a}" target="_blank" rel="noopener">${short(a)}</a>`;
+/**
+ * Links built from data the API or a publisher supplied (design 005, review change 8): only http(s) URLs are
+ * linked; anything else (javascript:, data:, a URL that does not parse) is shown as plain text. `text` is HTML
+ * the caller has already escaped.
+ */
+const safeUrl = (u) => {
+  try {
+    const x = new URL(String(u ?? ""), location.href);
+    return x.protocol === "http:" || x.protocol === "https:" ? x.href : null;
+  } catch {
+    return null;
+  }
+};
+const extLink = (u, text, cls = "", title = "") => {
+  const s = safeUrl(u);
+  const c = cls ? ` class="${cls}"` : "";
+  const t = title ? ` title="${esc(title)}"` : "";
+  return s ? `<a${c}${t} href="${esc(s)}" target="_blank" rel="noopener noreferrer">${text}</a>` : `<span${c}${t}>${text}</span>`;
+};
+/** A link to a route of this app; the id is encoded, so it stays inside the route whatever it contains. */
+const appLink = (route, id, text, cls = "") => `<a${cls ? ` class="${cls}"` : ""} href="#/${route}/${esc(encodeURIComponent(String(id ?? "")))}">${text}</a>`;
+/** An origin as an identity: scheme and host only, host in punycode (what the browser's URL parser gives), so look-alike names show as what they are. */
+const originLabel = (o) => {
+  try {
+    const u = new URL(String(o));
+    return u.protocol === "https:" || u.protocol === "http:" ? `${u.protocol}//${u.host}` : "(not a web origin)";
+  } catch {
+    return String(o ?? "");
+  }
+};
+const tx = (h) => (h ? extLink(`${status.chain.explorer}/tx/${encodeURIComponent(h)}`, esc(short(h)), "mono") : '<span class="small">none</span>');
+const addr = (a) => extLink(`${status.chain.explorer}/address/${encodeURIComponent(a ?? "")}`, esc(short(a)), "mono");
+/** A time from the API: Unix seconds (number or decimal string) or an ISO string; 0 or missing is no time. */
+const tsOf = (v) => {
+  if (v === undefined || v === null || v === "" || v === 0 || v === "0") return null;
+  if (typeof v === "number" || /^\d+$/.test(String(v))) {
+    const n = Number(v);
+    return n > 0 ? new Date(n < 1e12 ? n * 1000 : n) : null;
+  }
+  const d = new Date(String(v));
+  return Number.isNaN(d.getTime()) ? null : d;
+};
+const shortWhen = (v) => {
+  const d = tsOf(v);
+  return d ? d.toLocaleString(undefined, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+};
 const when = (iso) => new Date(iso).toLocaleString();
 
 async function api(path, opts, retried = false) {
@@ -70,7 +114,7 @@ const answerTotal = (a) => a.total ?? String(a.charges.reduce((s, c) => s + BigI
 /** How a charge reached the ledger: one transaction, a batch (with its public file), a claim, or still queued. */
 function recordCell(c) {
   if (c.queued) return '<span class="tag wait">queued for the next batch</span>';
-  if (c.batch) return `${tx(c.batch.tx)} <span class="small">batch #${c.batch.id} · <a href="api/batches/${esc(c.batch.root)}" target="_blank" rel="noopener">file</a></span>`;
+  if (c.batch) return `${tx(c.batch.tx)} <span class="small">batch #${esc(c.batch.id)} · ${extLink(`api/batches/${encodeURIComponent(c.batch.root)}`, "file")}</span>`;
   if (c.recordTx) return tx(c.recordTx);
   return `<span class="tag no">failed</span> <span class="small">${esc(c.error)}</span>`;
 }
@@ -90,7 +134,8 @@ function answerHtml(a, { full = false } = {}) {
           const fee = c.billable ? (paid ? usd(price.get(c.sourceId)) : "recording failed") : "not charged";
           const quote = c.kind === "code" ? `<pre class="quote code">${esc(c.quote)}</pre>` : `<div class="quote">${esc(c.quote)}</div>`;
           return `<div class="note${paid ? "" : " unpaid"}" id="note-${n}">
-            <div class="note-head"><span class="n">${n}</span><a class="src" href="${esc(c.url)}" target="_blank" rel="noopener">${esc(c.publisher)}</a><span class="fee">${fee}</span></div>
+            <div class="note-head"><span class="n">${n}</span>${extLink(c.url, esc(c.open ? originLabel(c.origin) : c.publisher), "src")}<span class="fee">${fee}</span></div>
+            ${c.open ? `<div class="unvetted">unvetted source · ${esc(originLabel(c.origin))}${c.publisher ? ` <span class="small">calls itself ${esc(c.publisher)}</span>` : ""}</div>` : ""}
             ${quote}
             <div class="note-meta">${checkLine(c)}<span>#${c.index}</span>${kindBadge(c)}</div>
           </div>`;
@@ -112,7 +157,7 @@ function answerHtml(a, { full = false } = {}) {
     : "";
   const charges = a.charges.length
     ? `<div class="table-scroll"><table class="charges"><thead><tr><th>Owed for this answer</th><th class="num">Citations</th><th class="num">Price</th><th class="num">Amount</th><th>Recorded on HSK Chain</th></tr></thead><tbody>
-        ${a.charges.map((c) => `<tr><td>${esc(c.publisher)}${c.mode === "claim" ? `<div class="small">accepted claim #${c.claimId}</div>` : ""}</td><td class="num">${c.count}</td><td class="num">${usd(c.pricePerCitation)}</td><td class="num">${usd(c.amount)}</td><td>${recordCell(c)}</td></tr>`).join("")}
+        ${a.charges.map((c) => `<tr><td>${esc(c.publisher)}${c.mode === "claim" ? `<div class="small">accepted claim #${esc(c.claimId)}</div>` : c.mode === "ruling" ? `<div class="small">upheld by the arbiter, claim #${esc(c.claimId)}</div>` : ""}</td><td class="num">${c.count}</td><td class="num">${usd(c.pricePerCitation)}</td><td class="num">${usd(c.amount)}</td><td>${recordCell(c)}</td></tr>`).join("")}
         ${(a.reads ?? []).map((r) => `<tr class="reads"><td>${esc(r.publisher)}<div class="small">reading, against a signed receipt</div></td><td class="num">${plural(r.passages, "passage")}</td><td class="num">${usd(r.readPrice)}</td><td class="num">${usd(r.amount)}</td><td>${r.tx && !/^0x0*$/.test(r.tx) ? `${tx(r.tx)} <span class="small">reads record</span>` : '<span class="tag wait">queued for the reads record</span>'}</td></tr>`).join("")}
       </tbody></table></div>`
     : `<p class="msg">No citation passed all three checks, so this answer owes nothing.</p>`;
@@ -121,7 +166,7 @@ function answerHtml(a, { full = false } = {}) {
       <div class="lines">${lines}</div>
       ${leftOut}
       ${charges}
-      ${full ? "" : `<p class="answer-foot">${when(a.createdAt)} · ${modeText(a)} · <a href="#/a/${a.id}">receipt</a></p>`}
+      ${full ? "" : `<p class="answer-foot">${when(a.createdAt)} · ${modeText(a)} · ${appLink("a", a.id, "receipt")}</p>`}
     </div>`;
 }
 
@@ -147,13 +192,13 @@ const EXPLORERS = { 11155111: "https://sepolia.etherscan.io", 84532: "https://se
 function otherChainTx(chainId, hash) {
   if (!hash) return "";
   const base = EXPLORERS[chainId];
-  return base ? `<a class="mono" href="${base}/tx/${esc(hash)}" target="_blank" rel="noopener" title="chain ${chainId}">${short(hash)}</a>` : `<span class="mono small" title="chain ${chainId}">${short(hash)}</span>`;
+  return base ? extLink(`${base}/tx/${encodeURIComponent(hash)}`, esc(short(hash)), "mono", `chain ${chainId}`) : `<span class="mono small" title="chain ${esc(chainId)}">${esc(short(hash))}</span>`;
 }
 // What the gateway itself last reported: its status, and whether it attributes the payment to our team name.
 function gatewayLine(s) {
   if (!s.gateway) return "";
   const who = s.gateway.attributionVerified === true ? ` · attributed to ${esc(s.merchantName ?? "our team")}` : s.gateway.attributionVerified === false ? " · not attributed to our team name" : "";
-  return `<div class="small">gateway: ${esc(s.gateway.status)}${who}${s.id ? ` · <a href="#/p/${esc(s.id)}">result</a>` : ""}</div>`;
+  return `<div class="small">gateway: ${esc(s.gateway.status)}${who}${s.id ? ` · ${appLink("p", s.id, "result")}` : ""}</div>`;
 }
 
 function settlementsHtml(list) {
@@ -204,7 +249,7 @@ function panelHtml(i) {
     <div class="panel-body">
       <div class="amount"><span class="amount-big">${tokenAmount(i.tokenTotalRaw, i.token)}</span><span class="small">on ${esc(i.token.network)} for a debt of ${usd(i.amount)}${i.hspMode === "sim" ? " · simulator" : ""}</span></div>
       <ol class="psteps">${steps.map(([label, s], k) => `<li class="${s}"><span class="dot">${s === "done" ? "✓" : s === "fail" ? "✗" : k + 1}</span>${label}</li>`).join("")}</ol>
-      ${after ? `<p class="pstate">${stateTag(i.state)} <a href="#/p/${esc(i.id)}">payment result</a></p>` : ""}
+      ${after ? `<p class="pstate">${stateTag(i.state)} ${appLink("p", i.id, "payment result")}</p>` : ""}
       <dl class="kv">
         <dt>Recipient</dt><dd>${addr(i.payTo)} <span class="small">registered on the ledger</span></dd>
         <dt>Payer</dt><dd>${addr(i.payer)} <span class="small">this agent's wallet</span></dd>
@@ -398,14 +443,36 @@ function tabBar(r) {
   </div><div class="small">${usd(paid)} of ${usd(total)} paid</div>`;
 }
 
+// Claims (design 004 A5, design 005 A1/E): a publisher files, the payer accepts or refutes, the publisher may escalate a
+// refutation to the arbiter, which upholds some or all passages or dismisses the claim.
+const CLAIM_TAG = { open: "wait", escalated: "wait", accepted: "ok", upheld: "ok", refuted: "no", dismissed: "no", expired: "no", withdrawn: "", mooted: "" };
+const CLAIM_TEXT = { open: "open", escalated: "with the arbiter", accepted: "accepted", upheld: "upheld by the arbiter", refuted: "refuted", dismissed: "dismissed by the arbiter", expired: "expired without a ruling", withdrawn: "withdrawn", mooted: "recorded meanwhile, nothing charged" };
+const claimTag = (st) => `<span class="tag ${CLAIM_TAG[st] ?? ""}">${esc(CLAIM_TEXT[st] ?? st)}</span>`;
+/** Filed, refuted, escalated, ruled: the steps a claim went through, with their times, and the ruling's record. */
+function claimTimeline(c) {
+  const last = c.status === "upheld" || c.status === "dismissed" ? "ruled" : ["accepted", "expired", "mooted", "withdrawn"].includes(c.status) ? c.status : "";
+  const steps = [
+    ["filed", c.filedAt],
+    ["refuted", c.refutedAt],
+    ["escalated", c.escalatedAt],
+    [last, c.ruledAt ?? (last && last !== "ruled" ? c.decidedAt : undefined)],
+  ].filter(([label, t]) => label && tsOf(t));
+  const rulingUrl = c.rulingUrl ?? c.ruling;
+  const ruling = rulingUrl ? ` · ${extLink(rulingUrl, "ruling")}` : "";
+  return steps.length || ruling ? `<div class="timeline small">${steps.map(([label, t]) => `${esc(label)} ${esc(shortWhen(t))}`).join(" → ")}${ruling}</div>` : "";
+}
+
 /** Claims against this agent, with accept and refute for the operator. */
 async function claimsInto(el, reload) {
   const list = await api("/api/claims").catch(() => []);
-  if (!el || !list.length) return;
-  el.innerHTML = `<h2>Claims against this agent</h2><div class="card"><p class="small">A publisher filed these on the ledger: one of the agent's answers used passages it did not record. Accepting records them at the price stored in the claim; refuting puts a reason on the ledger. A passage already recorded in a batch is never paid twice.</p>
-    <table class="tabs"><thead><tr><th>Claim</th><th>Answer</th><th class="num">Passages</th><th class="num">Amount</th><th></th></tr></thead><tbody>${list
-      .map((c) => `<tr><td>#${c.id}<div class="small">${esc(c.status)}</div></td><td>${c.question ? `<a href="#/a/${c.answerId}">${esc(c.question)}</a>` : `<span class="mono">${short(c.answerId)}</span>`}${c.recorded.length ? `<div class="small">already recorded: ${c.recorded.map((r) => `#${r.index} (${esc(r.how)})`).join(", ")}</div>` : ""}</td><td class="num">${c.indexes.map((i) => `#${i}`).join(", ")}</td><td class="num">${usd(BigInt(c.price) * BigInt(c.indexes.length))}</td><td>${c.status === "open" ? `<button class="plain" data-claim="accept" data-id="${c.id}">Accept</button> <button class="plain" data-claim="refute" data-id="${c.id}">Refute</button>` : ""}</td></tr>`)
-      .join("")}</tbody></table><p class="msg" id="claim-msg"></p></div>`;
+  if (!el || !Array.isArray(list) || !list.length) return;
+  el.innerHTML = `<h2>Claims against this agent</h2><div class="card"><p class="small">A publisher filed these on the ledger: one of the agent's answers used passages it did not record. Accepting records them at the price stored in the claim; refuting puts a reason on the ledger. A refuted claim can be escalated by the publisher to the arbiter, an agent operated by the team that rules by a fixed, re-runnable rule from the receipts and the ledger; while it is with the arbiter the agent can still accept it. A passage already recorded in a batch is never paid twice.</p>
+    <div class="table-scroll"><table class="tabs"><thead><tr><th>Claim</th><th>Answer</th><th class="num">Passages</th><th class="num">Amount</th><th></th></tr></thead><tbody>${list
+      .map((c) => {
+        const actions = [c.status === "open" || c.status === "escalated" ? `<button class="plain" data-claim="accept" data-id="${esc(c.id)}">Accept</button>` : "", c.status === "open" ? `<button class="plain" data-claim="refute" data-id="${esc(c.id)}">Refute</button>` : ""].filter(Boolean).join(" ");
+        return `<tr><td>#${esc(c.id)}<div>${claimTag(c.status)}</div>${c.trusted === false ? '<div class="small">from a source not on the trust list</div>' : ""}</td><td>${c.question ? appLink("a", c.answerId, esc(c.question)) : `<span class="mono">${esc(short(c.answerId))}</span>`}${claimTimeline(c)}${(c.recorded ?? []).length ? `<div class="small">already recorded: ${c.recorded.map((r) => `#${esc(r.index)} (${esc(r.how)})`).join(", ")}</div>` : ""}</td><td class="num">${(c.indexes ?? []).map((i) => `#${esc(i)}`).join(", ")}</td><td class="num">${usd(BigInt(c.price ?? 0) * BigInt((c.indexes ?? []).length))}</td><td class="actions">${actions}</td></tr>`;
+      })
+      .join("")}</tbody></table></div><p class="msg" id="claim-msg"></p></div>`;
   el.querySelectorAll("[data-claim]").forEach((btn) =>
     btn.addEventListener("click", async () => {
       const msg = document.getElementById("claim-msg");
@@ -416,7 +483,7 @@ async function claimsInto(el, reload) {
       msg.className = "msg";
       msg.textContent = refute ? "Refuting on the ledger…" : "Accepting: recording the passages on the ledger…";
       try {
-        await api(`/api/claims/${btn.dataset.id}/${btn.dataset.claim}`, { body: refute ? { reason } : {} });
+        await api(`/api/claims/${encodeURIComponent(btn.dataset.id)}/${btn.dataset.claim}`, { body: refute ? { reason } : {} });
         reload();
       } catch (e) {
         msg.className = "msg err";
@@ -521,7 +588,7 @@ async function askView() {
     if (!recent) return; // the view changed while loading
     recent.innerHTML = answers.length
       ? answers
-          .map((a) => `<a class="answer-row" href="#/a/${a.id}"><span class="ar-q">${esc(a.question)}</span><span class="ar-meta">${when(a.createdAt)} · ${plural(a.citations.filter((c) => c.billable).length, "paid citation")}</span><span class="ar-amt">${usd(a.total)}</span></a>`)
+          .map((a) => appLink("a", a.id, `<span class="ar-q">${esc(a.question)}</span><span class="ar-meta">${when(a.createdAt)} · ${plural(a.citations.filter((c) => c.billable).length, "paid citation")}</span><span class="ar-amt">${usd(a.total)}</span>`, "answer-row"))
           .join("")
       : `<p class="msg">No answers yet. Ask the first question above.</p>`;
     if (rows) {
@@ -571,6 +638,7 @@ async function receiptView(id) {
     <h1 class="question">${esc(a.question)}</h1>
     <p class="meta">${when(a.createdAt)} · ${modeText(a)} · ${usd(answerTotal(a))} owed</p>
     ${flowHtml(a, ledger)}
+    ${(a.openSources ?? []).length ? `<p class="open-note">This question was also sent to open sources, which the operator has not vetted: ${a.openSources.map((o) => extLink(originLabel(o.origin), esc(originLabel(o.origin)), "mono")).join(", ")}. Their passages are marked as unvetted.</p>` : ""}
     ${answerHtml(a, { full: true })}
     <details class="details"><summary>Technical details</summary>
       <dl class="kv"><dt>Answer id</dt><dd class="mono">${esc(a.id)}</dd>${a.payer ? `<dt>Paying agent</dt><dd>${addr(a.payer)}</dd>` : ""}${a.signature ? `<dt>Payer's signature over the id</dt><dd class="mono">${esc(short(a.signature))}</dd>` : ""}
@@ -643,26 +711,80 @@ async function resultView(id) {
 }
 
 async function publishersView() {
-  const rows = await api("/api/ledger");
+  const [rows, found] = await Promise.all([api("/api/ledger"), api("/api/sources/open").catch(() => null)]);
   view.innerHTML = `<h1>Publishers</h1><p class="lead">A publisher registers the Merkle root of its passages, a price per citation and a payout address on HSK Chain. Its agent serves passages with proofs and issues HSP orders.</p>
     <div class="pubs">${rows
       .map(
         (r) => `<article class="card pub">
-        <div class="pub-head"><h2>${esc(r.name)}</h2><a class="more" href="#/publisher/${esc(r.slug)}">Dashboard</a></div>
-        <div class="kinds">${(r.kinds ?? []).map((k) => `<span class="kind">${esc(KIND_TEXT[k] ?? k)}</span>`).join("")}${r.retired ? '<span class="tag no">retired</span>' : r.active === false ? '<span class="tag wait">paused</span>' : ""}</div>
+        <div class="pub-head"><h2>${esc(r.name)}</h2>${appLink("publisher", r.slug, "Dashboard", "more")}</div>
+        <div class="kinds">${(r.kinds ?? []).map((k) => `<span class="kind">${esc(KIND_TEXT[k] ?? k)}</span>`).join("")}${r.admitted ? '<span class="tag">admitted from the ledger</span>' : ""}${r.retired ? '<span class="tag no">retired</span>' : r.active === false ? '<span class="tag wait">paused</span>' : ""}</div>
         ${r.note ? `<p class="pub-note">${esc(r.note)}</p>` : ""}
-        <div class="pub-price"><span class="stat-value">${usd(r.pricePerCitation)}</span><span class="stat-label">per citation${BigInt(r.pricePerRead ?? 0) > 0n ? ` · ${usd(r.pricePerRead)} per passage read` : ""}</span></div>
+        <div class="pub-price"><span class="stat-value">${usd(r.pricePerCitation)}</span><span class="stat-label">per citation</span></div>
+        ${BigInt(r.pricePerRead ?? 0) > 0n || BigInt(r.pricePerTrain ?? 0) > 0n ? `<div class="small pub-extra">${[BigInt(r.pricePerRead ?? 0) > 0n ? `${usd(r.pricePerRead)} per passage read` : "", BigInt(r.pricePerTrain ?? 0) > 0n ? `${usd(r.pricePerTrain)} per passage taken for training` : ""].filter(Boolean).join(" · ")}</div>` : ""}
         <div class="pub-tab">${tabBar(r)}<div class="small">${plural(r.tab.citations, "citation")} · ${usd(r.outstanding)} owed now</div></div>
         <dl class="kv">
-          <dt>Passages</dt><dd>${r.passageCount} <span class="small">content version ${r.version}</span></dd>
-          <dt>Content root</dt><dd><span class="mono" title="${esc(r.contentRoot)}">${short(r.contentRoot)}</span></dd>
+          <dt>Passages</dt><dd>${esc(r.passageCount)} <span class="small">content version ${esc(r.version)}</span></dd>
+          <dt>Content root</dt><dd><span class="mono" title="${esc(r.contentRoot)}">${esc(short(r.contentRoot))}</span></dd>
           <dt>Payout address</dt><dd>${addr(r.payTo)}</dd>
-          <dt>Agent</dt><dd><a class="mono" href="${esc(r.agentUrl)}/terms" target="_blank" rel="noopener">${esc(r.agentUrl.replace(/^https?:\/\//, ""))}</a></dd>
-          ${r.bond !== undefined ? `<dt>Bond</dt><dd>${(Number(r.bond) / 1e18).toFixed(3)} HSK <span class="small">locked while registered</span></dd>` : ""}
+          <dt>Agent</dt><dd>${extLink(`${r.agentUrl}/terms`, esc(String(r.agentUrl ?? "").replace(/^https?:\/\//, "")), "mono")}</dd>
+          ${r.bond !== undefined ? `<dt>Bond</dt><dd>${hsk(r.bond)} <span class="small">locked while registered</span></dd>` : ""}
         </dl>
       </article>`,
       )
-      .join("")}</div>`;
+      .join("")}</div>
+    <div id="open-sources"></div>`;
+  // GET /api/sources/open answers { enabled, list, admitted, blocked }; an older form was the list itself
+  const list = Array.isArray(found) ? found : Array.isArray(found?.list) ? found.list : null;
+  if (list) openSourcesInto(document.getElementById("open-sources"), list.map((o) => ({ ...o, reasons: o.reasons ?? o.problems, lastChecked: o.lastChecked ?? o.checkedAt })), found?.enabled);
+}
+
+const hsk = (wei) => `${(Number(wei ?? 0) / 1e18).toFixed(3)} HSK`;
+const OPEN_TAG = { found: ["wait", "found, not admitted"], admitted: ["ok", "admitted"], blocked: ["no", "blocked"], failed: ["no", "checks failed"] };
+
+/**
+ * Sources registered on the ledger that are not on the operator's trust list (design 005, D). Their identity is
+ * the website that proved it owns the source, never the name they give themselves. Admitting one lets the agent
+ * pay it; blocking stops the agent from reading it.
+ */
+function openSourcesInto(el, list, enabled) {
+  if (!el) return;
+  el.innerHTML = `<h2>Found on the ledger</h2>
+    <div class="card"><p class="small">${enabled === false ? "Open discovery is off on this server. " : ""}Sources that registered on the ledger with a bond but are not on the operator's trust list. With open discovery on, a question may also go to up to three of them (largest bond first), and what they send is marked as unvetted. Each one is named by the website that proved it owns the source; the name it gives itself is shown only as a claim. The agent pays one only after the operator admits it.</p>
+    ${list.length ? `<div class="table-scroll"><table class="tabs open-sources"><thead><tr><th>Origin</th><th class="num">Bond</th><th class="num">Price</th><th>Status</th><th></th></tr></thead><tbody>${list
+      .map((o) => {
+        const [cls, label] = OPEN_TAG[o.status] ?? ["", o.status];
+        const id = esc(o.sourceId);
+        const buttons = [o.status === "found" ? `<button class="plain" data-open-act="admit" data-id="${id}" data-origin="${esc(originLabel(o.origin))}" data-owner="${esc(o.owner)}" data-payto="${esc(o.payTo)}">Admit</button>` : "", o.status !== "blocked" ? `<button class="plain" data-open-act="block" data-id="${id}" data-origin="${esc(originLabel(o.origin))}">Block</button>` : ""].filter(Boolean).join(" ");
+        return `<tr>
+          <td>${o.origin ? `<b class="mono">${esc(originLabel(o.origin))}</b>` : '<span class="small">no proven origin</span>'}${o.name ? `<div class="small">calls itself ${esc(o.name)}</div>` : ""}<div class="small">owner ${addr(o.owner)} · pays to ${addr(o.payTo)}</div>${tsOf(o.registeredAt) ? `<div class="small">registered ${esc(shortWhen(o.registeredAt))}</div>` : ""}</td>
+          <td class="num">${hsk(o.bond)}</td>
+          <td class="num">${usd(o.pricePerCitation ?? 0)}</td>
+          <td><span class="tag ${cls}">${esc(label)}</span>${(o.reasons ?? []).length ? `<ul class="reasons">${o.reasons.slice(0, 6).map((r) => `<li>${esc(r)}</li>`).join("")}</ul>` : ""}${tsOf(o.lastChecked) ? `<div class="small">checked ${esc(shortWhen(o.lastChecked))}</div>` : ""}</td>
+          <td class="actions">${buttons}</td></tr>`;
+      })
+      .join("")}</tbody></table></div>` : '<p class="msg">No other sources found on the ledger.</p>'}
+    <p class="msg" id="open-msg"></p></div>`;
+  el.querySelectorAll("[data-open-act]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      const admit = btn.dataset.openAct === "admit";
+      const ok = admit
+        ? window.confirm(`Admit ${btn.dataset.origin}?\n\nIts owner ${btn.dataset.owner} and payout address ${btn.dataset.payto} are pinned, and the agent may then pay it what it is owed.`)
+        : window.confirm(`Block ${btn.dataset.origin}? The agent stops reading from it.`);
+      if (!ok) return;
+      const msg = document.getElementById("open-msg");
+      btn.disabled = true;
+      msg.className = "msg";
+      msg.textContent = admit ? "Admitting: checking ownership again and pinning owner and payout address…" : "Blocking…";
+      try {
+        await api(`/api/sources/${encodeURIComponent(btn.dataset.id)}/${admit ? "admit" : "block"}`, { body: {} });
+        route();
+      } catch (e) {
+        msg.className = "msg err";
+        msg.textContent = e.message;
+        btn.disabled = false;
+      }
+    }),
+  );
 }
 
 /** One publisher's view: what of its content was cited and read, what it is owed and paid, its batches and claims. */
@@ -670,28 +792,33 @@ async function publisherView(slug) {
   const d = await api(`/api/publishers/${encodeURIComponent(slug)}/stats`);
   const t = d.tab ?? { citations: 0, batched: 0, reads: 0, due: 0, paid: 0, reported: 0 };
   const owed = BigInt(t.due) - BigInt(t.reported);
-  const claimRow = (c) => `<tr><td>#${c.id}</td><td>${esc(c.question ?? short(c.answerId))}</td><td class="num">${c.indexes.map((i) => `#${i}`).join(", ")}</td><td class="num">${usd(c.price)}</td><td><span class="tag ${c.status === "accepted" ? "ok" : c.status === "open" ? "wait" : "no"}">${esc(c.status)}</span></td></tr>`;
+  const claimRow = (c) => `<tr><td>#${esc(c.id)}</td><td>${c.question ? appLink("a", c.answerId, esc(c.question)) : `<span class="mono">${esc(short(c.answerId))}</span>`}${claimTimeline(c)}</td><td class="num">${(c.indexes ?? []).map((i) => `#${esc(i)}`).join(", ")}</td><td class="num">${usd(c.price ?? 0)}</td><td>${claimTag(c.status)}</td></tr>`;
+  const trainPrice = BigInt(d.onChain?.pricePerTrain ?? 0);
+  const trained = d.trained ?? t.trained;
+  const showTrain = trained !== undefined || trainPrice > 0n;
   view.innerHTML = `<p class="crumb"><a href="#/publishers">Publishers</a><span>/</span>${esc(d.name)}</p>
     <h1>${esc(d.name)}</h1>
     <p class="lead">What the answering agent cited and read of this publisher's content, what it owes and what it paid. Everything below comes from the agent's published answers and the ledger.</p>
-    <div class="stats stats4">
+    <div class="stats ${showTrain ? "stats5" : "stats4"}">
       <div><span class="stat-label">Citations recorded</span><span class="stat-value">${t.citations}</span><span class="small">${t.batched ? `${t.batched} in batches` : "each one proven on-chain"}</span></div>
       <div><span class="stat-label">Passages read</span><span class="stat-value">${t.reads ?? 0}</span><span class="small">${BigInt(d.onChain?.pricePerRead ?? 0) > 0n ? `${usd(d.onChain.pricePerRead)} each` : "reading is free"}</span></div>
+      ${showTrain ? `<div><span class="stat-label">Ingested for training</span><span class="stat-value">${esc(trained ?? 0)}</span><span class="small">${trainPrice > 0n ? `${usd(trainPrice)} per passage` : "not licensed for training"}</span></div>` : ""}
       <div><span class="stat-label">Owed now</span><span class="stat-value">${usd(owed)}</span><span class="small">${d.queued.citations || d.queued.reads ? `${d.queued.citations} citations and ${d.queued.reads} reads queued` : "nothing queued"}</span></div>
       <div><span class="stat-label">Paid</span><span class="stat-value">${usd(t.paid)}</span><span class="small">confirmed by this publisher</span></div>
     </div>
     <h2>Most cited passages</h2>
     <div class="card">${d.passages.length ? `<table class="tabs"><thead><tr><th>Passage</th><th class="num">Cited</th><th>In answers to</th></tr></thead><tbody>${d.passages
       .slice(0, 20)
-      .map((p) => `<tr><td><a href="${esc(p.url)}" target="_blank" rel="noopener">#${p.index}</a> ${kindBadge(p)}</td><td class="num">${p.cited}</td><td>${p.questions.map((q) => `<a href="#/a/${q.id}">${esc(q.question)}</a>`).join("<br>")}</td></tr>`)
+      .map((p) => `<tr><td>${extLink(p.url, `#${esc(p.index)}`)} ${kindBadge(p)}</td><td class="num">${esc(p.cited)}</td><td>${p.questions.map((q) => appLink("a", q.id, esc(q.question))).join("<br>")}</td></tr>`)
       .join("")}</tbody></table>` : '<p class="msg">Nothing of this publisher has been cited yet.</p>'}</div>
-    ${d.batches.length ? `<h2>Batches</h2><div class="card"><p class="small">Citations recorded in one transaction per batch. The publisher's agent checks every batch file against the root on the ledger.</p><ul class="plainlist">${d.batches.map((b) => `<li>batch #${b.id} · ${tx(b.tx)} · <a href="api/batches/${esc(b.root)}" target="_blank" rel="noopener">file</a> · <a href="${esc(d.onChain.uri)}/batches/${b.id}" target="_blank" rel="noopener">publisher's check</a></li>`).join("")}</ul></div>` : ""}
+    ${d.batches.length ? `<h2>Batches</h2><div class="card"><p class="small">Citations recorded in one transaction per batch. The publisher's agent checks every batch file against the root on the ledger.</p><ul class="plainlist">${d.batches.map((b) => `<li>batch #${esc(b.id)} · ${tx(b.tx)} · ${extLink(`api/batches/${encodeURIComponent(b.root)}`, "file")} · ${extLink(`${d.onChain.uri}/batches/${encodeURIComponent(b.id)}`, "publisher's check")}</li>`).join("")}</ul></div>` : ""}
     <h2>Claims</h2>
     <div class="card">${d.claims.length ? `<table class="tabs"><thead><tr><th>Claim</th><th>Answer</th><th class="num">Passages</th><th class="num">Price</th><th>Status</th></tr></thead><tbody>${d.claims.map(claimRow).join("")}</tbody></table>` : '<p class="msg">No claims. A publisher files one on the ledger when an audit finds a passage the agent used without recording it.</p>'}</div>
     <h2>Terms</h2>
     <div class="card"><dl class="kv">
       <dt>Price per citation</dt><dd>${usd(d.onChain.pricePerCitation)}</dd>
       <dt>Price per passage read</dt><dd>${usd(d.onChain.pricePerRead ?? 0)}</dd>
+      <dt>Training</dt><dd>${trainPrice > 0n ? `${usd(trainPrice)} per passage ingested` : "not licensed for training"}${d.terms?.licenseUrl ? ` · ${extLink(d.terms.licenseUrl, "machine-readable licence")}` : ""}</dd>
       <dt>Content</dt><dd>${d.onChain.passageCount} passages, version ${d.onChain.version} ${(d.terms?.kinds ?? []).map((k) => `<span class="kind">${esc(KIND_TEXT[k] ?? k)}</span>`).join("")}</dd>
       <dt>Payout address</dt><dd>${addr(d.onChain.payTo)}</dd>
       <dt>Billing</dt><dd>${esc(d.terms?.billing ?? "")}</dd>
@@ -722,7 +849,10 @@ function howView() {
       <li><b>Pay through HSP.</b> The publisher's agent states its terms as an HSP order. The answering agent reads the order back from the gateway, compares payee and amount with the ledger and locks a quote. A person sees recipient, payer and the exact amount and approves; only then does the agent sign the EIP-712 authorization. After a second approval the HSP gateway executes the payment.</li>
       <li><b>Confirm.</b> The agent reports the payment on the ledger. The publisher's agent looks for the transfer on-chain itself and only then confirms, which moves the amount from owed to paid. A report that matches no payment is rejected and the amount stays owed.</li>
     </ol></div>
-    <div class="card"><div class="src">Who counts the citations</div><p style="margin:6px 0 0">The answer is public and the content root is on-chain, so the publisher can run the same matcher over the answer and see any passage that was used but not recorded. It also holds the agent's signed receipt for every passage it sent. The receipt page has an audit button that does this.</p></div>`;
+    <div class="card"><div class="src">Who counts the citations</div><p style="margin:6px 0 0">The answer is public and the content root is on-chain, so the publisher can run the same matcher over the answer and see any passage that was used but not recorded. It also holds the agent's signed receipt for every passage it sent. The receipt page has an audit button that does this.</p></div>
+    <div class="card"><div class="src">Sources the operator has not vetted</div><p style="margin:6px 0 0">Anyone can register a source on the ledger by locking a bond. When open discovery is on, the agent may also ask up to three such sources per question, if the bond is large enough, the registration is old enough, and the source's website publishes a file that names the source and the key that registered it. That website is how the source is identified on this site; the name it gives itself is only shown as a claim. Their passages are marked as unvetted, the question they received is disclosed on the receipt, and the agent pays one only after the operator admits it.</p></div>
+    <div class="card"><div class="src">Claims, and the arbiter</div><p style="margin:6px 0 0">If a publisher's audit finds a passage an answer used without recording it, the publisher can file a claim on the ledger. The agent's operator accepts it, which records the passages at the price stored in the claim, or refutes it with a reason. A refuted claim can be escalated to the arbiter. The arbiter is an agent operated by the team, not an outside party. It rules by a fixed rule that uses no model: the passage must prove into the content the payer's signed receipt named, the published answer must repeat it, and the payer must not have recorded it already, on its own or in a batch. Each ruling is published with its inputs so anyone can run it again, and it can only charge what was claimed, at no more than the price at the time.</p></div>
+    <div class="card"><div class="src">Training licences</div><p style="margin:6px 0 0">A publisher can set a price for taking its passages to train a model. A trainer signs a receipt marked for training before it is sent the passages, and pays per passage through the same ledger and HSP flow. A training record proves which passages a key ingested, under which terms, and that it paid for them. It does not prove what a model learned from them, and it does not cover what the model later writes: answers still pay per citation.</p></div>`;
 }
 
 async function route() {
@@ -739,6 +869,7 @@ async function route() {
     el.title = `${status.hsp.url}: operator settings`;
     el.classList.toggle("on", hash.startsWith("#/operator"));
     document.getElementById("foot-ledger").innerHTML = `FootnoteLedger ${addr(status.chain.ledger)} on chain ${status.chain.id}`;
+    if (status.production && !document.getElementById("real-money")) document.body.insertAdjacentHTML("afterbegin", '<div id="real-money" class="real-money">Real money: payments on this site move real USDC.</div>');
     if (hash.startsWith("#/a/")) await receiptView(hash.slice(4));
     else if (hash.startsWith("#/p/")) await resultView(hash.slice(4));
     else if (hash.startsWith("#/settlements")) await settlementsView();

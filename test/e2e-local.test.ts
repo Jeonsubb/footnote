@@ -27,7 +27,7 @@ before(async () => {
     SIM_PORT: "47991", PUBLISHER_PORT: "47992", PUBLISHER_URL_OVERRIDE: "http://127.0.0.1:47992", OPERATOR_TOKEN: "", TRUSTED_SOURCE_IDS: "", TRUSTED_SOURCES: "", SIM_AUTH_VALIDITY_S: "3000", PAYER_GATEWAY_FOLLOW_S: "0", PAYER_RECORD_MODE: "each", HSP_OPERATOR_CONFIRMED: "", PUBLISHER_FETCH_ALLOW_HOSTS: "127.0.0.1", PUBLISHER_CLAIM_MIN_AGE_S: "0",
   });
   const { generatePrivateKey, privateKeyToAccount } = await import("viem/accounts");
-  const keyNames = ["DEPLOYER_KEY", "PAYER_KEY", "PUB1_KEY", "PUB2_KEY", "PUB3_KEY", "PUB4_KEY", "PUB5_KEY", "PUB6_KEY"];
+  const keyNames = ["DEPLOYER_KEY", "PAYER_KEY", "PUB1_KEY", "PUB2_KEY", "PUB3_KEY", "PUB4_KEY", "PUB5_KEY", "PUB6_KEY", "PUB7_KEY"];
   for (const name of keyNames) process.env[name] = generatePrivateKey(); // throwaway keys, funded below
   anvil = spawn(anvilBin, ["--port", String(RPC_PORT), "--chain-id", "133", "--silent"], { stdio: "ignore" });
   for (let i = 0; i < 50; i++) {
@@ -44,7 +44,7 @@ before(async () => {
     const hash = await wallet.deployContract({ abi: abi as never, bytecode: bytecode as `0x${string}`, args: args as never, account: deployer, chain: hskChain() });
     return (await publicClient().waitForTransactionReceipt({ hash })).contractAddress!;
   };
-  process.env.LEDGER_ADDRESS = await deploy(FootnoteLedgerAbi, FootnoteLedgerBytecode, [MIN_BOND]);
+  process.env.LEDGER_ADDRESS = await deploy(FootnoteLedgerAbi, FootnoteLedgerBytecode, [MIN_BOND, "0x0000000000000000000000000000000000000000", 0n, 0n]);
   process.env.SIM_TOKEN_ADDRESS = await deploy(TestUSDCAbi, TestUSDCBytecode);
   const mint = await wallet.writeContract({ account: deployer, chain: hskChain(), address: process.env.SIM_TOKEN_ADDRESS as `0x${string}`, abi: TestUSDCAbi, functionName: "mint", args: [accountFromEnv("PAYER_KEY").address, 50_000_000n] });
   await publicClient().waitForTransactionReceipt({ hash: mint });
@@ -57,7 +57,7 @@ before(async () => {
   for (const p of PUBLISHERS) {
     const corpus = loadCorpus(p.slug);
     const account = accountFromEnv(p.keyEnv);
-    await registerSource(account, { sourceId: corpus.sourceId, payTo: account.address, price: p.pricePerCitation, readPrice: p.pricePerRead, root: corpus.root, count: corpus.passages.length, uri: `http://127.0.0.1:47992/pub/${p.slug}`, bond });
+    await registerSource(account, { sourceId: corpus.sourceId, payTo: account.address, price: p.pricePerCitation, readPrice: p.pricePerRead, trainPrice: 0n, root: corpus.root, count: corpus.passages.length, uri: `http://127.0.0.1:47992/pub/${p.slug}`, bond });
     trusted.push(`${corpus.sourceId}@${account.address}`);
   }
   // the trust list pins each source to the key that registered it (a deployments file on this machine must not decide it)
@@ -217,7 +217,7 @@ test("a source registered by a stranger is not discovered, fetched from or paid"
   const stranger = privateKeyToAccount(generatePrivateKey());
   await rpc("anvil_setBalance", [stranger.address, "0x56bc75e2d63100000"]);
   const sourceId = `0x${"be".repeat(32)}` as const;
-  await ledger.registerSource(stranger, { sourceId, payTo: stranger.address, price: 1_000_000n, readPrice: 0n, root: `0x${"01".repeat(32)}`, count: 1, uri: "http://127.0.0.1:1/evil", bond: MIN_BOND });
+  await ledger.registerSource(stranger, { sourceId, payTo: stranger.address, price: 1_000_000n, readPrice: 0n, trainPrice: 0n, root: `0x${"01".repeat(32)}`, count: 1, uri: "http://127.0.0.1:1/evil", bond: MIN_BOND });
   assert.ok((await ledger.getSource(sourceId))!.active, "it is on the ledger");
   assert.ok(!(await agent.discoverPublishers(true)).some((p) => p.sourceId === sourceId));
   await assert.rejects(() => settle.prepareSettlement(sourceId), /not trusted/);
@@ -342,7 +342,7 @@ test("full text needs a signed receipt; receipts are kept, honoured once, and us
   const payerKey = chain.accountFromEnv("PAYER_KEY");
   const stranger = chain.accountFromEnv("DEPLOYER_KEY");
   const post = (body: unknown) => fetch(`${p.base}/passages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  const fields = (indexes: number[], issuedAt = Math.floor(Date.now() / 1000)) => ({ chainId: 133, ledger: process.env.LEDGER_ADDRESS as `0x${string}`, sourceId: p.sourceId, contentRoot: p.onChain.contentRoot, payer: payerKey.address, indexes, issuedAt, nonce: newReceiptNonce(), readPrice: p.onChain.pricePerRead });
+  const fields = (indexes: number[], issuedAt = Math.floor(Date.now() / 1000)) => ({ chainId: 133, ledger: process.env.LEDGER_ADDRESS as `0x${string}`, sourceId: p.sourceId, contentRoot: p.onChain.contentRoot, payer: payerKey.address, indexes, issuedAt, nonce: newReceiptNonce(), usage: 0 as const, price: p.onChain.pricePerRead });
   const send = async (f: ReturnType<typeof fields>, signer = payerKey, over: object = {}) => post({ payer: f.payer, indexes: f.indexes, issuedAt: f.issuedAt, nonce: f.nonce, signature: await signReceipt(signer, f), ...over });
   const good = fields([0, 1]);
   const first = await send(good);
@@ -362,7 +362,7 @@ test("full text needs a signed receipt; receipts are kept, honoured once, and us
   assert.equal((await post(null)).status, 400, "a body that is not an object is a bad request, not a crash");
   assert.equal((await fetch(`${p.base}/passages/0`)).status, 404, "the unsigned single-passage read is gone");
   assert.ok((await get(`${p.base}/search?k=abc&q=${encodeURIComponent(question)}`)).hits.length > 0, "a malformed k falls back to the default");
-  assert.equal((await send({ ...fields([4]), readPrice: p.onChain.pricePerRead + 10_000n })).status, 401, "a receipt signed at another read price than the registered one");
+  assert.equal((await send({ ...fields([4]), price: p.onChain.pricePerRead + 10_000n })).status, 401, "a receipt signed at another read price than the registered one");
   const audit = (b: unknown) => fetch(`${p.base}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) });
   assert.equal((await audit({ answerText: "x".repeat(30), payer: payerKey.address })).status, 400, "the older form (a text and the caller's own list) is no longer accepted");
   // asked in-process: over HTTP the server drops the connection mid-upload, which would break the next request on that socket
@@ -750,7 +750,7 @@ test("approval re-checks the ledger: more owed is fine, less owed or a changed r
   const src = (await ledger.getSource(row.publisher.sourceId))!;
   const publisherKey = chain.accountFromEnv(PUBLISHERS.find((p) => p.slug === "cpp-pitfalls")!.keyEnv);
   const elsewhere = chain.accountFromEnv("DEPLOYER_KEY").address;
-  const same = { sourceId: row.publisher.sourceId, price: src.pricePerCitation, readPrice: src.pricePerRead, root: src.contentRoot, count: src.passageCount, active: true, uri: src.uri };
+  const same = { sourceId: row.publisher.sourceId, price: src.pricePerCitation, readPrice: src.pricePerRead, trainPrice: 0n, root: src.contentRoot, count: src.passageCount, active: true, uri: src.uri };
   await ledger.updateSource(publisherKey, { ...same, payTo: elsewhere });
   try {
     await assert.rejects(() => settle.approveIntent(third.id), /recipient on the ledger changed/);
@@ -897,12 +897,12 @@ test("request limits, content that is not the registered version, and two confir
   const pub = (await agent.discoverPublishers(true)).find((x) => x.slug === slug)!;
   const src = (await ledger.getSource(pub.sourceId))!;
   const key = chain.accountFromEnv(PUBLISHERS.find((x) => x.slug === slug)!.keyEnv);
-  const same = { sourceId: pub.sourceId, payTo: src.payTo, price: src.pricePerCitation, readPrice: src.pricePerRead, count: src.passageCount, active: true, uri: src.uri };
+  const same = { sourceId: pub.sourceId, payTo: src.payTo, price: src.pricePerCitation, readPrice: src.pricePerRead, trainPrice: 0n, count: src.passageCount, active: true, uri: src.uri };
   await ledger.updateSource(key, { ...same, root: `0x${"12".repeat(32)}` });
   process.env.PUBLISHER_ROOT_CACHE_S = "0";
   try {
     const payer = chain.accountFromEnv("PAYER_KEY");
-    const f = { chainId: 133, ledger: process.env.LEDGER_ADDRESS as `0x${string}`, sourceId: pub.sourceId, contentRoot: src.contentRoot, payer: payer.address, indexes: [0], issuedAt: Math.floor(Date.now() / 1000), nonce: newReceiptNonce(), readPrice: src.pricePerRead };
+    const f = { chainId: 133, ledger: process.env.LEDGER_ADDRESS as `0x${string}`, sourceId: pub.sourceId, contentRoot: src.contentRoot, payer: payer.address, indexes: [0], issuedAt: Math.floor(Date.now() / 1000), nonce: newReceiptNonce(), usage: 0 as const, price: src.pricePerRead };
     const res = await fetch(`${pub.base}/passages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ payer: f.payer, indexes: f.indexes, issuedAt: f.issuedAt, nonce: f.nonce, signature: await signReceipt(payer, f) }) });
     assert.equal(res.status, 409);
     assert.match(((await res.json()) as { error: string }).error, /not the version registered/);

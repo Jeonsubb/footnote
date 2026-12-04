@@ -350,7 +350,8 @@ export async function register(a: Args): Promise<string[]> {
   const payToRaw = str(a, "pay-to");
   if (payToRaw && !isAddress(payToRaw)) throw new Error("--pay-to must be an address");
   const payTo = payToRaw ? getAddress(payToRaw) : account.address;
-  const args = { sourceId: corpus.sourceId, payTo, price, readPrice, root: corpus.root, count: corpus.passages.length, uri };
+  const trainPrice = units(str(a, "train-price") ?? "0", "--train-price", true);
+  const args = { sourceId: corpus.sourceId, payTo, price, readPrice, trainPrice, root: corpus.root, count: corpus.passages.length, uri };
   const dry = a.opt["dry-run"] === true;
   const out = [`chain ${settings.chainId()}  ledger ${settings.ledger()}  owner ${account.address}`, `source ${slug} ${corpus.sourceId}  root ${corpus.root}  passages ${corpus.passages.length}`];
   const onChain = await ledger.getSource(corpus.sourceId);

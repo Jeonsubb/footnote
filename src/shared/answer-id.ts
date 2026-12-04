@@ -2,7 +2,8 @@ import { keccak256, recoverMessageAddress, stringToBytes, type Hex } from "viem"
 import type { PrivateKeyAccount } from "viem/accounts";
 import { settings } from "./config.ts";
 
-type Sentences = { text: string; cites: { pid: string; quote: string }[] }[];
+/** A published sentence. Since design 005 (code review H1) each citation also names the passage it is (source, index), inside the signed id. */
+type Sentences = { text: string; cites: { pid: string; quote: string; sourceId?: string; index?: number }[] }[];
 
 /**
  * The id under which an answer's citations are recorded on the ledger: the hash of the question,
@@ -12,7 +13,7 @@ type Sentences = { text: string; cites: { pid: string; quote: string }[] }[];
  * (design 004, review change 1): an answer cannot be pinned on a payer that did not publish it.
  */
 export function answerIdOf(question: string, sentences: Sentences, createdAt: string, payer: Hex, where: { chainId: number; ledger: Hex } = { chainId: settings.chainId(), ledger: settings.ledger() }): Hex {
-  const plain = sentences.map((s) => ({ text: s.text, cites: s.cites.map((c) => ({ pid: c.pid, quote: c.quote })) }));
+  const plain = sentences.map((s) => ({ text: s.text, cites: s.cites.map((c) => (c.sourceId !== undefined && c.index !== undefined ? { pid: c.pid, quote: c.quote, sourceId: String(c.sourceId).toLowerCase(), index: c.index } : { pid: c.pid, quote: c.quote })) }));
   // the chain and the ledger are part of the id, so a signature over it is good on this deployment only (code review M2)
   return keccak256(stringToBytes(JSON.stringify({ q: question, sentences: plain, createdAt, payer: payer.toLowerCase(), chainId: where.chainId, ledger: where.ledger.toLowerCase() })));
 }
