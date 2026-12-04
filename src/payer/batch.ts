@@ -118,7 +118,7 @@ const publicBase = () => (envOpt("PAYER_PUBLIC_URL") ?? `http://127.0.0.1:${sett
 export interface FlushResult {
   sourceId: Hex;
   citations?: { tx: Hex; batchId: number; root: Hex; count: number } | { error: string };
-  reads?: { tx: Hex; passages: number } | { error: string };
+  reads?: { tx: Hex; passages: number; receipts: Hex[] } | { error: string };
 }
 
 const flushing = new Map<string, Promise<unknown>>();
@@ -234,7 +234,7 @@ export async function flushSource(payer: Hex, account: Parameters<typeof recordC
           q.reads = q.reads.filter((r) => r.pending !== root);
           q.readsRecorded = [...(q.readsRecorded ?? []), ...group.map((r) => r.receiptDigest.toLowerCase())].slice(-20_000);
         });
-        out.reads = { tx, passages };
+        out.reads = { tx, passages, receipts: group.map((r) => r.receiptDigest) };
       };
       try {
         finishR(await withLedgerLock(() => recordReads(account, { sourceId, receiptsRoot: root, passages, expectedReadPrice: src.pricePerRead, expectedVersion: src.version, uri: `${publicBase()}/api/batches/${root}` })));

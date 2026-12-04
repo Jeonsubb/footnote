@@ -11,7 +11,7 @@ import { envOpt, paths, settings } from "../shared/config.ts";
 import { clientIp, HttpError, RateLimiter } from "../shared/http.ts";
 import { toJson } from "../shared/store.ts";
 import { handleMcpRequest } from "../mcp/http.ts";
-import { ask, auditAnswer, discoverPublishers, getAnswer, hspStatus, ledgerRows, listAnswers, markBatched, markStale, payerAccount, payerAddress } from "./agent.ts";
+import { ask, auditAnswer, discoverPublishers, getAnswer, hspStatus, ledgerRows, listAnswers, markBatched, markReads, markStale, payerAccount, payerAddress } from "./agent.ts";
 import { dueSources, flushSourceLocked, queued, readBatchFile, recordMode, type FlushNotes } from "./batch.ts";
 import { acceptClaimFor, listClaims, refuteClaimFor, setClaimFlush } from "./claims.ts";
 import { approveIntent, approveMany, advanceIntent, currentOperatorCode, dismissIntent, releaseIntent, listIntents, prepareAll, prepareSettlement, publicIntent, runIntent, setBeforePrepare, settlementsView, startSweeper, submitIntent, submitMany } from "./settle.ts";
@@ -21,6 +21,7 @@ export const flushFor = async (sourceId: Hex) => {
   const notes: FlushNotes = {};
   const r = await flushSourceLocked(payerAddress(), payerAccount(), sourceId, markBatched, notes);
   if (notes.stale?.length) markStale(notes.stale);
+  if (r.reads && "tx" in r.reads) markReads(r.reads.receipts, r.reads.tx);
   return r;
 };
 setClaimFlush((sourceId) => flushFor(sourceId));

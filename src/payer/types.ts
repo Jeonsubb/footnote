@@ -123,7 +123,7 @@ export interface AnswerRecord {
   /** The payer's signature over the answer id (design 004, review change 1). Absent on answers written before it. */
   signature?: Hex;
   /** Passages read from publishers that charge for reading, queued for the reads record. */
-  reads?: { slug: string; publisher: string; sourceId: Hex; passages: number; readPrice: bigint; amount: bigint; receipt: Hex }[];
+  reads?: { slug: string; publisher: string; sourceId: Hex; passages: number; readPrice: bigint; amount: bigint; receipt: Hex; tx?: Hex }[];
 }
 
 export interface SettlementRecord {

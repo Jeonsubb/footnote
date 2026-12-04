@@ -113,7 +113,7 @@ function answerHtml(a, { full = false } = {}) {
   const charges = a.charges.length
     ? `<div class="table-scroll"><table class="charges"><thead><tr><th>Owed for this answer</th><th class="num">Citations</th><th class="num">Price</th><th class="num">Amount</th><th>Recorded on HSK Chain</th></tr></thead><tbody>
         ${a.charges.map((c) => `<tr><td>${esc(c.publisher)}${c.mode === "claim" ? `<div class="small">accepted claim #${c.claimId}</div>` : ""}</td><td class="num">${c.count}</td><td class="num">${usd(c.pricePerCitation)}</td><td class="num">${usd(c.amount)}</td><td>${recordCell(c)}</td></tr>`).join("")}
-        ${(a.reads ?? []).map((r) => `<tr class="reads"><td>${esc(r.publisher)}<div class="small">reading, against a signed receipt</div></td><td class="num">${plural(r.passages, "passage")}</td><td class="num">${usd(r.readPrice)}</td><td class="num">${usd(r.amount)}</td><td><span class="tag wait">queued for the reads record</span></td></tr>`).join("")}
+        ${(a.reads ?? []).map((r) => `<tr class="reads"><td>${esc(r.publisher)}<div class="small">reading, against a signed receipt</div></td><td class="num">${plural(r.passages, "passage")}</td><td class="num">${usd(r.readPrice)}</td><td class="num">${usd(r.amount)}</td><td>${r.tx && !/^0x0*$/.test(r.tx) ? `${tx(r.tx)} <span class="small">reads record</span>` : '<span class="tag wait">queued for the reads record</span>'}</td></tr>`).join("")}
       </tbody></table></div>`
     : `<p class="msg">No citation passed all three checks, so this answer owes nothing.</p>`;
   return `<div class="card answer">

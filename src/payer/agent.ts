@@ -279,6 +279,14 @@ export function markBatched(file: { sourceId: Hex; batchId?: number; tx?: Hex; r
   });
 }
 
+/** Marks the read fees a reads record paid for. */
+export function markReads(receipts: Hex[], tx: Hex): void {
+  const set = new Set(receipts.map((r) => r.toLowerCase()));
+  answers.update((s) => {
+    for (const a of s.list) for (const r of a.reads ?? []) if (set.has(r.receipt.toLowerCase())) r.tx = tx;
+  });
+}
+
 /** Marks queued charges whose content was replaced before the batch was written (code review M5). */
 export function markStale(entries: { answerId: Hex; sourceId: Hex; index: number }[]): void {
   if (!entries.length) return;
