@@ -150,7 +150,7 @@ export function buildPayerApp(): Hono {
       if (url.startsWith(`${base}/pub`)) return fetch(`${settings.publisherBase().replace(/\/$/, "")}${url.slice(base.length)}`, init);
       return fetch(url, { ...init, headers: { ...(init.headers ?? {}), "x-footnote-internal": INTERNAL_SECRET } });
     }) as unknown as Parameters<typeof handleMcpRequest>[1] extends infer C ? (C extends { fetch?: infer F } ? F : never) : never;
-    const reply = await handleMcpRequest(body, { baseUrl: mcpBase(), ip: ip(c), allow, fetch: internalFetch });
+    const reply = await handleMcpRequest(body, { baseUrl: mcpBase(), publicUrl: envOpt("PAYER_PUBLIC_URL"), ip: ip(c), allow, fetch: internalFetch });
     return reply === undefined ? c.body(null, 202) : json(c, reply);
   });
   app.get("/mcp", (c) => c.body(null, 405, { allow: "POST" }));

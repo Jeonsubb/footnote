@@ -19,6 +19,8 @@ export type FetchLike = (url: string, init?: { method?: string; headers?: Record
 
 export interface ToolContext {
   baseUrl: string; // where Footnote's HTTP API is, e.g. http://43.200.46.88
+  /** Public address of the web app, for receipt links, when baseUrl is an internal address. */
+  publicUrl?: string;
   fetch: FetchLike;
   timeoutMs?: number;
   /** Who is calling (for rate limits), when the transport knows it. */
@@ -212,7 +214,7 @@ export const TOOLS: ToolDef[] = [
     async run(args, ctx) {
       const question = str(args.question, "question", 2, 300);
       limit(ctx, "mcp-ask", 8, 600_000);
-      const s = summarizeAnswer((await call(ctx, "/api/ask", { question })) as Answer, ctx.baseUrl);
+      const s = summarizeAnswer((await call(ctx, "/api/ask", { question })) as Answer, ctx.publicUrl ?? ctx.baseUrl);
       return { content: [{ type: "text", text: answerText(s) }], structuredContent: s };
     },
   },
@@ -223,7 +225,7 @@ export const TOOLS: ToolDef[] = [
     inputSchema: { type: "object", properties: { id: { type: "string", pattern: "^0x[0-9a-fA-F]{64}$", description: "Answer id" } }, required: ["id"], additionalProperties: false },
     annotations: { readOnlyHint: true, openWorldHint: true },
     async run(args, ctx) {
-      const s = summarizeAnswer((await call(ctx, `/api/answers/${answerId(args.id)}`)) as Answer, ctx.baseUrl);
+      const s = summarizeAnswer((await call(ctx, `/api/answers/${answerId(args.id)}`)) as Answer, ctx.publicUrl ?? ctx.baseUrl);
       return { content: [{ type: "text", text: answerText(s) }], structuredContent: s };
     },
   },

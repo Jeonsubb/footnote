@@ -8,7 +8,7 @@
  */
 import { defaultContext, handlePayload, PARSE_ERROR, type ToolContext } from "./tools.ts";
 
-export interface McpRequestContext extends Partial<Pick<ToolContext, "baseUrl" | "fetch" | "timeoutMs">> {
+export interface McpRequestContext extends Partial<Pick<ToolContext, "baseUrl" | "publicUrl" | "fetch" | "timeoutMs">> {
   /** The caller's address, for rate limits. */
   ip?: string;
   /**
