@@ -5,7 +5,9 @@
   "type": "module",
   "description": "An answering agent that pays the sources it actually cited, settled agent-to-agent through HSP on HSK Chain.",
   "license": "MIT",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test test/*.test.ts",
@@ -23,7 +25,9 @@
     "publisher": "tsx scripts/publisher.ts",
     "mcp": "tsx src/mcp/stdio.ts",
     "eval": "tsx scripts/eval.ts",
-    "eval:build": "tsx scripts/eval-build.ts"
+    "eval:build": "tsx scripts/eval-build.ts",
+    "prod:check": "tsx scripts/prod-check.ts",
+    "train:ingest": "tsx scripts/train-ingest.ts"
   },
   "dependencies": {
     "@hono/node-server": "^1.13.7",

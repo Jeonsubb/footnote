@@ -177,6 +177,40 @@ What it adds:
 Still not done: paying for training (not attributable per answer), open discovery of unknown publishers, slashing
 bonds, an arbiter for claims, and real USDC (needs HSP production).
 
+## Version 3 (design 005): open discovery, an arbiter, training licences, production readiness
+
+Built on the night of 2026-12-04, following [design 005](docs/designs/005-open-arbiter-training-production.md), its
+[fresh design review](docs/designs/reviews/005-round1.md) and [fresh code review](docs/designs/reviews/005-code-review.md)
+(4 high findings fixed before release). It runs at `http://43.200.46.88/v3/` with its own ledger, keys and state, against
+the HSP simulator; v1 and v2 are untouched.
+
+| | |
+|---|---|
+| FootnoteLedger v3, HSK Chain testnet | `0x9576dedf65df365e6f905913c57d9f3e7f482125` |
+| Arbiter (team-operated, deterministic) | `0xfb29E51843609E0978e88049Ba336C7329db2675` |
+
+- **Open discovery.** With `PAYER_OPEN_DISCOVERY=1` the agent also reads sources that registered with a bond but are not on its
+  trust list, after the source's website proves it owns the source (`/.well-known/footnote.json` listing the source id and its
+  on-chain owner). They are named by that origin, marked unvetted, capped at three per question, and fetched only through a
+  fetcher that pins the checked address. Their citations are owed; they are paid only after the operator admits them.
+- **A claim arbiter.** A refuted claim can be escalated (with a fee) to an arbiter that rules deterministically from the
+  evidence the publisher committed at filing: the answer as the payer signed it (including which passage each sentence cites),
+  the passages with their proofs, and the payer's own access receipts. It upholds only passages the payer was served, used and
+  did not record, at no more than the price at the time; every ruling record is published and its hash is on the ledger.
+- **Training licences.** A trainer signs usage-1 receipts, takes passages with proofs, writes a dataset manifest, and pays per
+  passage ingested (`recordTraining`). The publisher serves its terms as an RSL 1.0 licence (`/pub/:slug/license.xml`) and checks
+  training records against its receipts. A training record proves what was ingested under which terms and that it was paid for;
+  it does not prove what a model learned.
+- **Production readiness.** `HSP_ENV=production` (assumed on chain 177 with the real gateway) refuses to start without the
+  settings that keep real money safe; `npm run prod:check` is a read-only preflight. HSP's agent payment server is QA only today;
+  the steps the team takes for real USDC are in [docs/production.md](docs/production.md).
+
+Shown live on 2026-12-05 against the v3 ledger (simulated gateway, test tokens): an open source was found, cited as unvetted,
+admitted and paid; five passages were ingested for training and paid; and a claim went through filing, refutation, escalation
+and an upheld ruling (ruling tx `0xb24a7fb63ef111175ed070827257459ea77a9880ec57053c475f7e0c681b8f01`, record at
+`/v3/arbiter/rulings/0`). For that claim the payer's queued records were removed by hand to stand in for a payer that does not
+record what it uses.
+
 ## Run it
 
 Requirements: Node 20 or newer. Foundry is needed only to rebuild or test the contracts.
@@ -207,8 +241,8 @@ HSP_MODE=real npm run hsp:probe   # lists the gateway's tools, schemas and chain
 ## Tests
 
 ```sh
-npm test                 # 134 tests; two suites run the whole flow on local anvil chains (v1 flows and design 004)
-npm run test:contracts   # 36 Foundry tests (needs: cd contracts && forge install foundry-rs/forge-std --no-git)
+npm test                 # 154 tests; four suites run whole flows on local anvil chains (v1, design 004, design 005 payer side, the arbiter)
+npm run test:contracts   # 55 Foundry tests (needs: cd contracts && forge install foundry-rs/forge-std --no-git)
 ```
 
 The local end-to-end tests deploy both contracts, register the publishers, answer a question, record citations and pay in three steps through the simulated gateway. They also cover what must not happen: two prepares at once give one quote; two submits at once move money once; a quote that runs out before approval is never signed; a signature that was given but never submitted blocks further payment until the chain's clock is past its validity, and only then is a fresh order paid, once; a stranger's source on the ledger is ignored; an unsigned or replayed invoice request is refused; the publisher rejects a report only on proof and stays undecided when it cannot see the transaction yet; passage text is not served without a signed receipt, and a receipt works once.
