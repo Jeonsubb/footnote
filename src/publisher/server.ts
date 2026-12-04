@@ -13,14 +13,19 @@ import { getAddress, isAddress, verifyMessage, type Hex } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
 import { accountFromEnv } from "../chain/client.ts";
 import { chainReader, transferIn } from "../chain/readers.ts";
-import { answerPayerOf, citedOnChain, confirmPayment, getSettlement, getSource, paymentIdHash, rejectPayment, tabOf, trustedPayees } from "../chain/ledger.ts";
+import { batchCount, batchLeaf, confirmPayment, fileClaim, getBatch, getSettlement, getSource, isCited, openClaimOf, paymentIdHash, readLeaf, readsRecords, rejectPayment, tabOf, trustedPayees, type BatchOnChain } from "../chain/ledger.ts";
 import { buildCartMandate, HspClient, type ChainToken } from "../hsp/client.ts";
 import { envOpt, PUBLISHERS, settings, type PublisherConfig } from "../shared/config.ts";
-import { answerIdOf } from "../shared/answer-id.ts";
+import { answerIdOf, answerSignedBy } from "../shared/answer-id.ts";
+import { passageHash, usesRow } from "../shared/content.ts";
+import { buildTree, leafOf, verifyProof } from "../shared/merkle.ts";
+import { findParaphrases } from "../shared/paraphrase.ts";
+import { fetchSmallJson } from "../shared/safefetch.ts";
+import { timingSafeEqual } from "node:crypto";
 import { clientIp, HttpError, jsonObject, RateLimiter } from "../shared/http.ts";
 import { invoiceRequestMessage } from "../shared/invoice.ts";
 import { operatorCode } from "../shared/operator.ts";
-import { loadCorpus, proofOf, type Corpus } from "../shared/corpus.ts";
+import { kindsOf, loadCorpus, proofOf, type Corpus } from "../shared/corpus.ts";
 import { JsonStore, toJson } from "../shared/store.ts";
 import { evictReceipts, isBytes32, normalizeIndexes, receiptDigest, verifyReceipt } from "../shared/receipt.ts";
 import { canonical, indexText, reproduces, tokens } from "../shared/text.ts";
@@ -56,6 +61,22 @@ interface StoredReceipt {
   signature: Hex;
   servedAt: string;
   known?: boolean; // the signer has a tab with this source on the ledger
+  readPrice?: string; // price per passage read signed into the receipt (decimal units)
+  billed?: string; // root of the verified reads record that covers this receipt
+}
+
+/** A batch of this source as the publisher checked it (design 004, review change 2). */
+interface BatchCheck {
+  id: number;
+  payer: Hex;
+  root: Hex;
+  count: number;
+  uri: string;
+  ok: boolean;
+  problems: string[];
+  entries: { answerId: Hex; index: number; textHash: Hex; leafProof: Hex[] }[]; // hashes and proofs only, never text
+  duplicates: number; // entries already recorded earlier for the same answer and passage
+  checkedAt: string;
 }
 
 const MAX_INDEXES_PER_RECEIPT = 16;
@@ -66,6 +87,13 @@ const RECEIPT_WINDOW_S = 300; // how old a receipt may be
 const RECEIPT_FUTURE_S = 30; // how far ahead of this server's clock
 const MAX_AUDIT_TEXT = 20_000; // characters of answer text an audit will compare
 const MAX_AUDIT_LOOKUPS = 64; // reproduced passages looked up on the ledger per audit
+const MAX_UNPAID_PER_PAYER = 2000; // receipts owed a read fee kept per payer until a reads record covers them
+const MAX_BATCH_ENTRIES = 1000; // entries a batch file may have to be checked
+const BATCH_SCAN = 200; // most recent batches looked at
+/** Hosts a batch or reads list may be fetched from although they resolve to a private address (tests, a local payer). */
+const fetchAllow = () => (envOpt("PUBLISHER_FETCH_ALLOW_HOSTS") ?? "").split(",").map((h) => h.trim()).filter(Boolean);
+/** How old an answer must be before a claim is filed: its citations may still be queued for the payer's next batch. */
+const claimMinAgeMs = () => Number(envOpt("PUBLISHER_CLAIM_MIN_AGE_S") ?? "4200") * 1000;
 
 interface Decision {
   outcome: "confirmed" | "rejected" | "pending";
@@ -81,7 +109,8 @@ class Publisher {
   readonly invoices: JsonStore<{ list: Invoice[] }>;
   readonly lastInvoiceRequest = new Map<Hex, number>();
   readonly receipts: JsonStore<{ list: StoredReceipt[] }>;
-  private registeredRoot: { at: number; root: Hex | undefined } | undefined;
+  private registeredRoot: { at: number; root: Hex | undefined; readPrice: bigint } | undefined;
+  readonly batchChecks: JsonStore<{ list: BatchCheck[] }>;
   private readonly knownPayers = new Map<Hex, { at: number; known: boolean }>();
   private readonly df = new Map<string, number>();
   private readonly passageTokens: string[][];
@@ -92,7 +121,9 @@ class Publisher {
     this.hsp = new HspClient(settings.hspUrl(), `footnote-publisher-${cfg.slug}`);
     this.invoices = new JsonStore(`invoices-${cfg.slug}.json`, { list: [] });
     this.receipts = new JsonStore(`receipts-${cfg.slug}.json`, { list: [] }, true);
-    this.passageTokens = this.corpus.passages.map((p) => tokens(p.text));
+    this.batchChecks = new JsonStore(`batches-${cfg.slug}.json`, { list: [] }, true);
+    // a code block or a table row is found by its document's title too (search only; the passage text and hash are unchanged)
+    this.passageTokens = this.corpus.passages.map((p) => tokens(p.kind === "data" || p.kind === "code" ? `${p.text} ${this.corpus.meta.docs[p.doc]?.title ?? ""}` : p.text));
     for (const toks of this.passageTokens) for (const t of new Set(toks)) this.df.set(t, (this.df.get(t) ?? 0) + 1);
   }
 
@@ -106,11 +137,13 @@ class Publisher {
       contentRoot: this.corpus.root,
       passageCount: this.corpus.passages.length,
       pricePerCitation: this.cfg.pricePerCitation,
+      pricePerRead: this.cfg.pricePerRead,
+      kinds: kindsOf(this.corpus),
       currency: "USD (6 decimals), settled through HSP",
       payTo: this.account.address,
       ledger: settings.ledger(),
       chainId: settings.chainId(),
-      billing: "one charge per verified cited passage per answer",
+      billing: this.cfg.pricePerRead > 0n ? "one charge per verified cited passage per answer, and one per passage read against a signed receipt" : "one charge per verified cited passage per answer; reading is free",
     };
   }
 
@@ -136,6 +169,8 @@ class Publisher {
       .map(({ p }) => ({
         index: p.index,
         doc: p.doc,
+        kind: p.kind ?? "text",
+        ...(p.loc ? { loc: p.loc } : {}),
         preview: this.preview(p.text),
         neighbors: [p.index - 1, p.index + 1, p.index + 2, p.index - 2].filter((i) => this.corpus.passages[i]?.doc === p.doc), // nearest first
       }));
@@ -148,8 +183,16 @@ class Publisher {
 
   /** The root registered on the ledger for this source, re-read at most every PUBLISHER_ROOT_CACHE_S (30) seconds unless `force`. */
   private async ledgerRoot(force = false): Promise<Hex | undefined> {
-    if (force || !this.registeredRoot || Date.now() - this.registeredRoot.at > Number(envOpt("PUBLISHER_ROOT_CACHE_S") ?? "30") * 1000) this.registeredRoot = { at: Date.now(), root: (await getSource(this.corpus.sourceId))?.contentRoot };
-    return this.registeredRoot.root;
+    return (await this.registered(force)).root;
+  }
+
+  /** Root and read price registered on the ledger, re-read at most every PUBLISHER_ROOT_CACHE_S seconds unless `force`. */
+  private async registered(force = false): Promise<{ root: Hex | undefined; readPrice: bigint }> {
+    if (force || !this.registeredRoot || Date.now() - this.registeredRoot.at > Number(envOpt("PUBLISHER_ROOT_CACHE_S") ?? "30") * 1000) {
+      const src = await getSource(this.corpus.sourceId);
+      this.registeredRoot = { at: Date.now(), root: src?.contentRoot, readPrice: src?.pricePerRead ?? 0n };
+    }
+    return this.registeredRoot;
   }
 
   /** Whether a key has ever owed this source anything on the ledger; a throwaway key has not. */
@@ -174,8 +217,11 @@ class Publisher {
     const now = Math.floor(Date.now() / 1000);
     const at = issuedAt as number;
     if (at > now + RECEIPT_FUTURE_S || at < now - RECEIPT_WINDOW_S) throw new HttpError(401, `issuedAt must be within the last ${RECEIPT_WINDOW_S} seconds of this server's clock (server time ${now})`);
-    const fields = { chainId: settings.chainId(), ledger: settings.ledger(), sourceId: this.corpus.sourceId, contentRoot: this.corpus.root, payer: getAddress(payer), indexes: normalizeIndexes(indexes as number[]), issuedAt: at, nonce };
-    if (!(await verifyReceipt(fields, signature as Hex))) throw new HttpError(401, "receipt is not signed by the payer for these passages and this content version");
+    // the read price signed into the receipt must be the one registered on the ledger (design 004, review change 5)
+    const readPrice = (await this.registered()).readPrice;
+    const fields = { chainId: settings.chainId(), ledger: settings.ledger(), sourceId: this.corpus.sourceId, contentRoot: this.corpus.root, payer: getAddress(payer), indexes: normalizeIndexes(indexes as number[]), issuedAt: at, nonce, readPrice };
+    if (!(await verifyReceipt(fields, signature as Hex)) && !(await verifyReceipt({ ...fields, readPrice: (await this.registered(true)).readPrice }, signature as Hex))) throw new HttpError(401, "receipt is not signed by the payer for these passages, this content version and the registered read price");
+    fields.readPrice = this.registeredRoot!.readPrice;
     // the content may have been re-registered within the last minute: look again before refusing
     if ((await this.ledgerRoot()) !== this.corpus.root && (await this.ledgerRoot(true)) !== this.corpus.root) throw new HttpError(409, "this agent's content is not the version registered on the ledger");
     const known = await this.payerKnown(fields.payer);
@@ -191,10 +237,22 @@ class Publisher {
     const passages = fields.indexes.map((i) => this.corpus.passages[i]!);
     this.receipts.update((s) => {
       if (known) for (const r of s.list) if (r.payer === fields.payer) r.known = true;
-      s.list.unshift({ digest, payer: fields.payer, contentRoot: fields.contentRoot, indexes: fields.indexes, textHashes: passages.map((p) => p.textHash), issuedAt: fields.issuedAt, nonce, sourceId: fields.sourceId, chainId: fields.chainId, ledger: fields.ledger, signature: signature as Hex, servedAt: new Date().toISOString(), known });
-      evictReceipts(s.list, { total: MAX_STORED_RECEIPTS, perPayer: MAX_RECEIPTS_PER_PAYER, replayableSince: Math.floor(Date.now() / 1000) - RECEIPT_WINDOW_S - RECEIPT_FUTURE_S });
+      s.list.unshift({ digest, payer: fields.payer, contentRoot: fields.contentRoot, indexes: fields.indexes, textHashes: passages.map((p) => p.textHash), issuedAt: fields.issuedAt, nonce, sourceId: fields.sourceId, chainId: fields.chainId, ledger: fields.ledger, signature: signature as Hex, servedAt: new Date().toISOString(), known, ...(fields.readPrice > 0n ? { readPrice: fields.readPrice.toString() } : {}) });
+      // a receipt that is owed a read fee is kept until a verified reads record covers it, or for 30 days
+      // only for payers that owe this source something (a throwaway key does not), and at most MAX_UNPAID_PER_PAYER each (code review H5)
+      const keepUntil = Date.now() - 30 * 24 * 3600_000;
+      const perPayer = new Map<Hex, number>();
+      const unpaid = s.list.filter((r) => {
+        if (!r.readPrice || r.billed || !r.known || Date.parse(r.servedAt) <= keepUntil) return false;
+        const n = (perPayer.get(r.payer) ?? 0) + 1;
+        perPayer.set(r.payer, n);
+        return n <= MAX_UNPAID_PER_PAYER;
+      });
+      const rest = s.list.filter((r) => !unpaid.includes(r));
+      evictReceipts(rest, { total: MAX_STORED_RECEIPTS, perPayer: MAX_RECEIPTS_PER_PAYER, replayableSince: Math.floor(Date.now() / 1000) - RECEIPT_WINDOW_S - RECEIPT_FUTURE_S });
+      s.list = [...unpaid, ...rest].sort((a, b) => b.issuedAt - a.issuedAt);
     });
-    return { passages: passages.map((p) => ({ sourceId: this.corpus.sourceId, index: p.index, doc: p.doc, url: p.url, text: p.text, textHash: p.textHash, proof: proofOf(this.corpus, p.index) })) };
+    return { passages: passages.map((p) => ({ sourceId: this.corpus.sourceId, index: p.index, doc: p.doc, url: p.url, text: p.text, textHash: p.textHash, kind: p.kind ?? "text", ...(p.loc ? { loc: p.loc } : {}), proof: proofOf(this.corpus, p.index) })) };
   }
 
   /** A payer's receipts, newest first, each with everything that was signed. A signature is shown only once it is too old to be replayed. */
@@ -239,7 +297,7 @@ class Publisher {
     const paymentRequestId = `FN-${this.cfg.slug}-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
     const expiresAt = new Date(Date.now() + 2 * 3600_000);
     const price = this.cfg.pricePerCitation;
-    const label = price > 0n && outstanding % price === 0n ? `${outstanding / price} verified citations of ${this.cfg.name}` : `Verified citations of ${this.cfg.name}`;
+    const label = `Verified citations${this.cfg.pricePerRead > 0n ? " and reads" : ""} of ${this.cfg.name}`.slice(0, 120);
     const order = await this.hsp.createOrder({
       merchantName: settings.merchantName(),
       payTo,
@@ -345,67 +403,231 @@ class Publisher {
   }
 
   /**
-   * Audit of a published answer against this publisher's content: which passages the answer
-   * reproduces, which of them were not recorded as cited, and for each whether (and when) the
-   * payer signed a receipt for that text.
+   * Audit of a published answer against this publisher's content: which passages the answer uses
+   * (repeats them, or for a data row states its values), which of them were not recorded as cited,
+   * and for each whether (and when) the payer signed a receipt for that text.
    *
-   * When the answer itself is given (question, sentences, time) nothing is taken on the caller's
-   * word: the answer id is recomputed from it, and who recorded citations for that id and which
-   * passages they recorded are read from the ledger. The older form, a text plus the caller's own
-   * list of recorded passages, is still accepted and marked as such.
+   * Nothing is taken on the caller's word (design 004, review change 1): the answer id is recomputed
+   * from the answer, which names its payer, and the payer's signature over that id must check out.
+   * What was recorded is read from the ledger for that payer, and from the batches the answer names,
+   * each checked against the batch root on the ledger.
+   *
+   * With `claim`, unrecorded passages that are in none of the payer's verified batches are claimed on
+   * the ledger (one open claim per payer, answer and source). A paraphrase finding is reported, never claimed.
    */
-  async audit(input: { answer?: { question: string; sentences: { text: string; cites: { pid: string; quote: string }[] }[]; createdAt: string }; answerText?: string; recorded?: { index: number; textHash?: Hex }[]; payer?: Hex }) {
-    const text = canonical(input.answer ? input.answer.sentences.map((s) => s.text).join(" ") : (input.answerText ?? ""));
+  async audit(input: { answer: { question: string; sentences: { text: string; cites: { pid: string; quote: string }[] }[]; createdAt: string; payer: Hex; signature: Hex }; batches?: number[]; claim?: boolean }) {
+    const a = input.answer;
+    const sentences = a.sentences.slice(0, 300).map((s) => s.text);
+    const text = canonical(sentences.join(" "));
     if (text.length > MAX_AUDIT_TEXT) throw new HttpError(400, `the answer is longer than ${MAX_AUDIT_TEXT} characters`);
-    // the same question the payer asks itself before publishing: do the answer's sentences, taken together, repeat this passage?
-    const answerText = indexText(input.answer ? input.answer.sentences.slice(0, 300).map((s) => s.text) : [text]);
-    const used = this.corpus.passages.filter((p) => reproduces(p.text, answerText));
+    const answerId = answerIdOf(a.question, a.sentences, a.createdAt, a.payer);
+    if (!(await answerSignedBy(answerId, a.signature, a.payer))) throw new HttpError(400, "the answer is not signed by the payer it names; nothing is audited against that payer");
+    const payer = getAddress(a.payer);
+    // the same question the payer asks itself before publishing: does the answer use this passage?
+    const answerText = indexText(sentences);
+    const used = this.corpus.passages.filter((p) => (p.kind === "data" ? usesRow(p.text, sentences, { question: a.question }) : reproduces(p.text, answerText)));
 
-    let basis: "ledger" | "caller";
-    let answerId: Hex | undefined;
-    let payer = input.payer;
-    let isRecorded: (p: { index: number; textHash: Hex }) => boolean;
-    if (input.answer) {
-      basis = "ledger";
-      answerId = answerIdOf(input.answer.question, input.answer.sentences, input.answer.createdAt);
-      const onChain = new Map<number, boolean>();
-      try {
-        payer = await answerPayerOf(answerId); // undefined: nobody recorded anything under this answer
-        // one read per reproduced passage, a few at a time; an answer reproduces a handful of passages, and the rest are not looked up
-        const look = payer ? used.slice(0, MAX_AUDIT_LOOKUPS) : [];
-        for (let k = 0; k < look.length; k += 8) await Promise.all(look.slice(k, k + 8).map(async (p) => void onChain.set(p.index, await citedOnChain(answerId!, this.corpus.sourceId, p.index))));
-      } catch (e) {
-        console.error(`[publisher] audit could not read the ledger: ${(e as Error).message.split("\n")[0]!.slice(0, 200)}`);
-        throw new HttpError(503, "the ledger could not be read; try again");
+    const onChain = new Map<number, boolean>();
+    const inBatch = new Map<number, number>(); // passage index -> verified batch id that records it for this answer
+    try {
+      const look = used.slice(0, MAX_AUDIT_LOOKUPS);
+      for (let k = 0; k < look.length; k += 8) await Promise.all(look.slice(k, k + 8).map(async (p) => void onChain.set(p.index, await isCited(payer, answerId, this.corpus.sourceId, p.index))));
+      // the payer's batches are found here, not taken from the caller (code review H4); the ids the caller names are looked at too
+      const ids = new Set([...(await this.batchIdsOf(payer)), ...(input.batches ?? []).slice(0, 20)]);
+      for (const id of ids) {
+        const check = await this.checkBatch(id).catch(() => undefined);
+        if (!check) continue;
+        if (!check.ok || check.payer.toLowerCase() !== payer.toLowerCase()) continue;
+        for (const e of check.entries) if (e.answerId.toLowerCase() === answerId.toLowerCase()) inBatch.set(e.index, id);
       }
-      isRecorded = (p) => onChain.get(p.index) === true;
-    } else {
-      basis = "caller";
-      const recorded = input.recorded ?? [];
-      const recHashes = new Set(recorded.flatMap((r) => (r.textHash ? [r.textHash.toLowerCase()] : [])));
-      const recIndexes = new Set(recorded.flatMap((r) => (r.textHash ? [] : [r.index]))); // bare numbers mean the current version
-      isRecorded = (p) => recHashes.has(p.textHash.toLowerCase()) || recIndexes.has(p.index);
+    } catch (e) {
+      if (e instanceof HttpError) throw e;
+      console.error(`[publisher] audit could not read the ledger: ${(e as Error).message.split("\n")[0]!.slice(0, 200)}`);
+      throw new HttpError(503, "the ledger could not be read; try again");
     }
-    const mine = payer ? this.receipts.get().list.filter((r) => r.payer === payer) : [];
+    const isRecorded = (p: { index: number }) => onChain.get(p.index) === true || inBatch.has(p.index);
+    const mine = this.receipts.get().list.filter((r) => r.payer === payer);
     /** The earliest receipt of this payer that covers a passage text. */
     const evidence = (hash: Hex) => {
-      const own = mine.filter((r) => r.textHashes.includes(hash)).sort((a, b) => a.issuedAt - b.issuedAt)[0];
+      const own = mine.filter((r) => r.textHashes.includes(hash)).sort((x, y) => x.issuedAt - y.issuedAt)[0];
       return { issuedAt: own?.issuedAt ?? null, receiptDigest: own?.digest ?? null };
     };
+    const unrecorded = used.filter((p) => !isRecorded(p));
+
+    // paraphrase: sentences that restate a passage this payer signed for, without its wording (publisher-side finding)
+    const signed = new Set(mine.flatMap((r) => r.textHashes.map((h) => h.toLowerCase())));
+    const skip = new Set([...used.map((p) => p.index), ...this.corpus.passages.filter((p) => isRecorded(p)).map((p) => p.index)]);
+    const pool = this.corpus.passages.filter((p) => signed.has(p.textHash.toLowerCase()) && !skip.has(p.index)).map((p) => ({ index: p.index, text: p.text, source: this.cfg.slug }));
+    const para = pool.length ? await findParaphrases(sentences, pool, { max: 12 }).catch((e) => ({ finding: "publisher-side" as const, found: null, looked: 0, reason: (e as Error).message.slice(0, 80) })) : { finding: "publisher-side" as const, found: [], looked: 0 };
+
+    let claim: { claimId?: number; tx?: Hex; open?: number; reason?: string } | undefined;
+    if (input.claim && unrecorded.length) {
+      const indexes = unrecorded.map((p) => p.index).filter((i) => !inBatch.has(i)).slice(0, 16);
+      const open = await openClaimOf(payer, answerId, this.corpus.sourceId).catch(() => undefined);
+      if (open !== undefined) claim = { open, reason: "a claim for this answer is already open" };
+      else if (!indexes.length) claim = { reason: "every unrecorded passage is in a verified batch" };
+      else if (Date.now() - Date.parse(a.createdAt) < claimMinAgeMs()) claim = { reason: "the answer is too recent: its citations may still be queued for the payer's next batch" };
+      else {
+        try {
+          const r = await fileClaim(this.account, { sourceId: this.corpus.sourceId, payer, answerId, indexes, evidenceUri: `${settings.publisherBase()}/pub/${this.cfg.slug}/terms`, payerSig: a.signature });
+          claim = { claimId: r.claimId, tx: r.hash };
+        } catch (e) {
+          claim = { reason: `the claim could not be filed: ${(e as Error).message.split("\n")[0]!.slice(0, 120)}` };
+        }
+      }
+    }
     return {
-      basis, // ledger: read from the chain under the recomputed answer id; caller: the list the caller sent
+      basis: "ledger" as const,
       answerId,
-      payer: payer ?? null,
+      payer,
       recorded: used.filter(isRecorded).length,
       reproduced: used.map((p) => p.index),
-      unrecorded: used.filter((p) => !isRecorded(p)).map((p) => ({ index: p.index, preview: this.preview(p.text) })),
-      ok: used.every(isRecorded),
-      lookedUp: basis === "ledger" ? Math.min(used.length, MAX_AUDIT_LOOKUPS) : undefined,
-      // per reproduced passage: was it recorded, and did the payer sign for it (with which receipt, dated when)
-      passages: used.map((p) => ({ index: p.index, recorded: isRecorded(p), ...evidence(p.textHash) })),
-      signedFor: payer ? new Set(mine.flatMap((r) => r.textHashes)).size : undefined,
+      unrecorded: unrecorded.map((p) => ({ index: p.index, preview: this.preview(p.text) })),
+      ok: unrecorded.length === 0,
+      lookedUp: Math.min(used.length, MAX_AUDIT_LOOKUPS),
+      // per used passage: was it recorded (and how), and did the payer sign for it (with which receipt, dated when)
+      passages: used.map((p) => ({ index: p.index, recorded: isRecorded(p), batch: inBatch.get(p.index) ?? null, ...evidence(p.textHash) })),
+      signedFor: new Set(mine.flatMap((r) => r.textHashes)).size,
+      paraphrased: para.found === null ? null : para.found.map((v) => ({ index: v.index, sentence: v.sentence, preview: this.preview(v.passage) })),
+      paraphraseNote: para.found === null ? (para as { reason?: string }).reason : `publisher-side finding; ${para.looked} pairs looked at`,
+      ...(claim ? { claim } : {}),
     };
   }
+
+  /**
+   * Checks one batch of this source (design 004, review change 2): the file at the batch's uri must give
+   * the root on the ledger with the count on the ledger, each leaf proof must reach that root, and each
+   * passage proof must reach the content root the batch was recorded against. The result is kept and
+   * published; files are fetched with a size and time limit, over http(s) only.
+   */
+  async checkBatch(id: number, force = false): Promise<BatchCheck> {
+    const kept = this.batchChecks.get().list.find((b) => b.id === id);
+    // a check that passed is final; one that failed (the file could not be read, say) is tried again after five minutes
+    if (kept && !force && (kept.ok || Date.now() - Date.parse(kept.checkedAt) < 5 * 60_000)) return kept;
+    const b: BatchOnChain = await getBatch(id);
+    if (b.sourceId.toLowerCase() !== this.corpus.sourceId.toLowerCase()) throw new HttpError(400, "batch belongs to another source");
+    const problems: string[] = [];
+    let entries: BatchCheck["entries"] = [];
+    let raw: { root?: string; entries?: { answerId?: string; index?: number; textHash?: string; proof?: string[]; leafProof?: string[] }[] } = {};
+    if (b.count > MAX_BATCH_ENTRIES) problems.push(`the ledger counts ${b.count} entries, more than this agent checks (${MAX_BATCH_ENTRIES})`);
+    else {
+      try {
+        raw = (await fetchSmallJson(b.uri, { maxBytes: 1_000_000, allowHosts: fetchAllow() })) as typeof raw;
+      } catch (e) {
+        problems.push(`batch file could not be read: ${(e as Error).message.slice(0, 80)}`);
+      }
+    }
+    const list = Array.isArray(raw.entries) ? raw.entries.slice(0, MAX_BATCH_ENTRIES + 1) : [];
+    if (!problems.length && raw.root?.toLowerCase() !== b.root.toLowerCase()) problems.push("file root differs from the ledger");
+    if (!problems.length && list.length !== b.count) problems.push(`file has ${list.length} entries, the ledger counts ${b.count}`);
+    // entries this payer already has in another verified batch of this source: a double record (code review H2)
+    const elsewhere = new Set(this.batchChecks.get().list.filter((x) => x.ok && x.id !== id && x.payer.toLowerCase() === b.payer.toLowerCase()).flatMap((x) => x.entries.map((e) => `${e.answerId}:${e.index}`.toLowerCase())));
+    const seen = new Set<string>();
+    let duplicates = 0;
+    if (!problems.length) {
+      for (const e of list) {
+        const ok = isBytes32(e.answerId) && Number.isInteger(e.index) && isBytes32(e.textHash) && Array.isArray(e.proof) && e.proof.length <= 64 && e.proof.every(isBytes32) && Array.isArray(e.leafProof) && e.leafProof.length <= 64 && e.leafProof.every(isBytes32);
+        if (!ok) {
+          problems.push("an entry is malformed");
+          break;
+        }
+        const leaf = batchLeaf(b.payer, e.answerId as Hex, b.sourceId, e.index!, e.textHash as Hex);
+        if (!verifyProof(e.leafProof as Hex[], b.root, leaf)) problems.push(`entry ${e.answerId!.slice(0, 10)}#${e.index} does not prove into the batch root`);
+        if (!verifyProof(e.proof as Hex[], b.contentRoot, leafOf(b.sourceId, e.index!, e.textHash as Hex))) problems.push(`passage #${e.index} is not in the content the batch was recorded against`);
+        const k = `${e.answerId}:${e.index}`.toLowerCase();
+        if (seen.has(k) || elsewhere.has(k)) duplicates++;
+        seen.add(k);
+        entries.push({ answerId: e.answerId as Hex, index: e.index!, textHash: e.textHash as Hex, leafProof: e.leafProof as Hex[] });
+        if (problems.length > 20) break;
+      }
+      // and against what was recorded one answer at a time (a few at a time, at most 200 lookups)
+      const look = entries.slice(0, 200);
+      for (let k = 0; k < look.length; k += 8) {
+        const hits = await Promise.all(look.slice(k, k + 8).map((e) => isCited(b.payer, e.answerId, b.sourceId, e.index).catch(() => false)));
+        duplicates += hits.filter(Boolean).length;
+      }
+    }
+    if (problems.length) entries = [];
+    const check: BatchCheck = { id, payer: b.payer, root: b.root, count: b.count, uri: b.uri, ok: problems.length === 0, problems: problems.slice(0, 20), entries, duplicates, checkedAt: new Date().toISOString() };
+    this.batchChecks.update((s) => {
+      s.list = [check, ...s.list.filter((x) => x.id !== id)].slice(0, 2000);
+    });
+    return check;
+  }
+
+  /** Ids of this source's batches among the most recent BATCH_SCAN on the ledger, optionally only one payer's. */
+  private batchIdCache: { at: number; ids: { id: number; payer: Hex }[] } | undefined;
+  async batchIdsOf(payer?: Hex): Promise<number[]> {
+    if (!this.batchIdCache || Date.now() - this.batchIdCache.at > 30_000) {
+      const n = await batchCount();
+      const ids: { id: number; payer: Hex }[] = [];
+      const from = Math.max(0, n - BATCH_SCAN);
+      for (let k = n - 1; k >= from; k -= 8) {
+        const chunk = Array.from({ length: Math.min(8, k - from + 1) }, (_, j) => k - j);
+        const got = await Promise.all(chunk.map((id) => getBatch(id)));
+        for (const b of got) if (b.sourceId.toLowerCase() === this.corpus.sourceId.toLowerCase()) ids.push({ id: b.id, payer: b.payer });
+      }
+      this.batchIdCache = { at: Date.now(), ids };
+    }
+    return this.batchIdCache.ids.filter((x) => !payer || x.payer.toLowerCase() === payer.toLowerCase()).map((x) => x.id);
+  }
+
+  /** This source's recent batches, checked. */
+  async batches(): Promise<BatchCheck[]> {
+    const out: BatchCheck[] = [];
+    for (const id of (await this.batchIdsOf()).slice(0, 50)) out.push(await this.checkBatch(id).catch((e) => ({ id, payer: "0x" as Hex, root: "0x" as Hex, count: 0, uri: "", ok: false, problems: [(e as Error).message.slice(0, 80)], entries: [], duplicates: 0, checkedAt: new Date().toISOString() })));
+    return out;
+  }
+
+  /**
+   * Checks the reads records of this source against the receipts this agent served: every digest in the
+   * published list must be a receipt it served to that payer, with that many passages, and the list must
+   * give the root on the ledger. Covered receipts are marked billed. Reads it served that no record covers
+   * are reported as unbilled.
+   */
+  async checkReads() {
+    const records = await readsRecords(this.corpus.sourceId);
+    const results = [];
+    const counted = new Map<string, string>(); // receipt digest -> root of the first record that paid for it
+    for (const r of records.slice(-20)) {
+      const problems: string[] = [];
+      let digests: { receiptDigest?: string; passages?: number }[] = [];
+      try {
+        const body = (await fetchSmallJson(r.uri, { maxBytes: 512 * 1024, allowHosts: fetchAllow() })) as { receipts?: typeof digests };
+        digests = Array.isArray(body.receipts) ? body.receipts.slice(0, 5000) : [];
+      } catch (e) {
+        problems.push(`reads list could not be read: ${(e as Error).message.slice(0, 80)}`);
+      }
+      const leaves = digests.flatMap((d) => (isBytes32(d.receiptDigest) && Number.isInteger(d.passages) ? [readLeaf(d.receiptDigest as Hex, d.passages!)] : []));
+      if (!leaves.length || buildTree(leaves).root.toLowerCase() !== r.root.toLowerCase()) problems.push("the list does not give the root on the ledger");
+      const total = digests.reduce((n, d) => n + (Number(d.passages) || 0), 0);
+      if (total !== r.passages) problems.push(`the list counts ${total} passages, the ledger ${r.passages}`);
+      const stored = this.receipts.get().list;
+      for (const d of digests) {
+        const own = stored.find((x) => x.digest.toLowerCase() === String(d.receiptDigest).toLowerCase());
+        const key = String(d.receiptDigest).toLowerCase();
+        if (counted.has(key) && counted.get(key) !== r.root) problems.push(`receipt ${key.slice(0, 10)} is paid for in two records`);
+        counted.set(key, counted.get(key) ?? r.root);
+        if (!own) problems.push(`receipt ${key.slice(0, 10)} is not one this agent served`);
+        else if (own.payer.toLowerCase() !== r.payer.toLowerCase()) problems.push(`receipt ${own.digest.slice(0, 10)} was served to another payer`);
+        else if (Number(d.passages) > own.indexes.length) problems.push(`receipt ${own.digest.slice(0, 10)} is paid for more passages than it named`);
+        else if (Number(d.passages) < own.indexes.length) problems.push(`receipt ${own.digest.slice(0, 10)}: paid for ${d.passages} of the ${own.indexes.length} passages served (the payer says the rest did not arrive intact)`);
+      }
+      if (!problems.length) this.receipts.update((s) => s.list.filter((x) => digests.some((d) => String(d.receiptDigest).toLowerCase() === x.digest.toLowerCase())).forEach((x) => void (x.billed = r.root)));
+      results.push({ payer: r.payer, root: r.root, passages: r.passages, amount: r.amount, tx: r.txHash, ok: problems.length === 0, problems: problems.slice(0, 10) });
+    }
+    const unbilled = this.receipts.get().list.filter((x) => x.readPrice && !x.billed && x.issuedAt < Math.floor(Date.now() / 1000) - 3600);
+    return { records: results, unbilledReceipts: unbilled.length, unbilledPassages: unbilled.reduce((n, x) => n + x.indexes.length, 0) };
+  }
+}
+
+/** The publisher operator's token (PUBLISHER_OPERATOR_TOKEN, or OPERATOR_TOKEN when both agents share a machine). */
+function publisherOperator(header: string | undefined): boolean {
+  const token = envOpt("PUBLISHER_OPERATOR_TOKEN") ?? envOpt("OPERATOR_TOKEN");
+  if (!token || !header) return false;
+  const a = Buffer.from(header);
+  const b = Buffer.from(token);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 export function buildPublisherApp(): Hono {
@@ -471,29 +693,37 @@ export function buildPublisherApp(): Hono {
     return json(c, r, r.outcome === "pending" ? 202 : 200);
   });
   app.post("/pub/:slug/audit", async (c) => {
-    if (!allow(`audit:${ip(c)}`, 30, 10 * 60_000)) throw new HttpError(429, "too many audits, please slow down");
-    const body = (await jsonObject(c)) as { answer?: unknown; answerText?: unknown; recorded?: unknown; payer?: unknown };
+    // per publisher: one audit of an answer asks every publisher once, and they share this process
+    if (!allow(`audit:${c.req.param("slug")}:${ip(c)}`, 30, 10 * 60_000)) throw new HttpError(429, "too many audits, please slow down");
+    const body = (await jsonObject(c)) as { answer?: unknown; batches?: unknown; claim?: unknown };
     const p = get(c.req.param("slug"));
-    if (body.answer !== undefined) {
-      // the answer as published: question, sentences with their citations, and the time it was written
-      const a = body.answer as { question?: unknown; sentences?: unknown; createdAt?: unknown } | null;
-      const okSentence = (s: unknown): s is { text: string; cites: { pid: string; quote: string }[] } => {
-        const o = s as { text?: unknown; cites?: unknown } | null;
-        return !!o && typeof o.text === "string" && o.text.length <= 4000 && Array.isArray(o.cites) && o.cites.length <= 20 && o.cites.every((x: unknown) => !!x && typeof (x as { pid?: unknown }).pid === "string" && typeof (x as { quote?: unknown }).quote === "string");
-      };
-      if (!a || typeof a.question !== "string" || typeof a.createdAt !== "string" || !Array.isArray(a.sentences) || a.sentences.length === 0 || a.sentences.length > 60 || !a.sentences.every(okSentence)) throw new HttpError(400, "answer must be { question, sentences: [{ text, cites: [{ pid, quote }] }], createdAt }");
-      return json(c, await p.audit({ answer: { question: a.question, sentences: a.sentences, createdAt: a.createdAt } }));
-    }
-    if (typeof body.answerText !== "string" || !body.answerText) throw new HttpError(400, "answer or answerText is required");
-    if (body.answerText.length > 20_000) throw new HttpError(400, "answerText is too long");
-    if (body.payer !== undefined && (typeof body.payer !== "string" || !isAddress(body.payer))) throw new HttpError(400, "payer must be an address");
-    // each recorded passage is a number (index in the current version) or { index, textHash }
-    const recorded = (Array.isArray(body.recorded) ? body.recorded : []).slice(0, 500).flatMap((r: unknown) => {
-      if (Number.isInteger(r)) return [{ index: r as number }];
-      const o = r as { index?: unknown; textHash?: unknown } | null;
-      return o && typeof o === "object" && Number.isInteger(o.index) ? [{ index: o.index as number, textHash: isBytes32(o.textHash) ? o.textHash : undefined }] : [];
-    });
-    return json(c, await p.audit({ answerText: body.answerText, recorded, payer: body.payer ? getAddress(body.payer as string) : undefined }));
+    // the answer as published: question, sentences with their citations, the time it was written, its payer and the payer's signature over its id
+    const a = body.answer as { question?: unknown; sentences?: unknown; createdAt?: unknown; payer?: unknown; signature?: unknown } | null;
+    const okSentence = (s: unknown): s is { text: string; cites: { pid: string; quote: string }[] } => {
+      const o = s as { text?: unknown; cites?: unknown } | null;
+      return !!o && typeof o.text === "string" && o.text.length <= 4000 && Array.isArray(o.cites) && o.cites.length <= 20 && o.cites.every((x: unknown) => !!x && typeof (x as { pid?: unknown }).pid === "string" && typeof (x as { quote?: unknown }).quote === "string");
+    };
+    if (!a || typeof a.question !== "string" || typeof a.createdAt !== "string" || !Array.isArray(a.sentences) || a.sentences.length === 0 || a.sentences.length > 60 || !a.sentences.every(okSentence) || typeof a.payer !== "string" || !isAddress(a.payer) || typeof a.signature !== "string")
+      throw new HttpError(400, "answer must be { question, sentences: [{ text, cites: [{ pid, quote }] }], createdAt, payer, signature }");
+    const batches = (Array.isArray(body.batches) ? body.batches : []).filter((x): x is number => Number.isInteger(x) && (x as number) >= 0).slice(0, 20);
+    // filing a claim is this publisher's own act and costs it gas: only its operator may ask for it (code review H4)
+    const claim = body.claim === true && publisherOperator(c.req.header("x-operator-token"));
+    if (body.claim === true && !claim) throw new HttpError(401, "filing a claim needs this publisher's operator token");
+    return json(c, await p.audit({ answer: { question: a.question, sentences: a.sentences, createdAt: a.createdAt, payer: getAddress(a.payer), signature: a.signature as Hex }, batches, claim }));
+  });
+  app.get("/pub/:slug/batches", async (c) => {
+    if (!allow(`batches:${ip(c)}`, 30, 10 * 60_000)) throw new HttpError(429, "too many requests, please slow down");
+    return json(c, { batches: (await get(c.req.param("slug")).batches()).map(({ entries, ...b }) => ({ ...b, entries: entries.length })) });
+  });
+  app.get("/pub/:slug/batches/:id", async (c) => {
+    const id = Number(c.req.param("id"));
+    if (!Number.isInteger(id) || id < 0) throw new HttpError(400, "batch id must be a number");
+    if (!allow(`batches:${ip(c)}`, 30, 10 * 60_000)) throw new HttpError(429, "too many requests, please slow down");
+    return json(c, await get(c.req.param("slug")).checkBatch(id));
+  });
+  app.get("/pub/:slug/reads", async (c) => {
+    if (!allow(`reads:${ip(c)}`, 20, 10 * 60_000)) throw new HttpError(429, "too many requests, please slow down");
+    return json(c, await get(c.req.param("slug")).checkReads());
   });
   app.get("/pub/:slug/statement", async (c) => {
     const p = get(c.req.param("slug"));
@@ -506,6 +736,9 @@ export function buildPublisherApp(): Hono {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const port = settings.publisherPort();
-  serve({ fetch: buildPublisherApp().fetch, port, hostname: envOpt("BIND_HOST") ?? "127.0.0.1" });
+  const app = buildPublisherApp();
+  serve({ fetch: app.fetch, port, hostname: envOpt("BIND_HOST") ?? "127.0.0.1" });
+  // every five minutes each publisher checks (and keeps a copy of the result of) the batches recorded against it (code review M11)
+  setInterval(() => void fetch(`http://127.0.0.1:${port}/pub`).then((r) => r.json()).then((list: { slug: string }[]) => Promise.all(list.map((x) => fetch(`http://127.0.0.1:${port}/pub/${x.slug}/batches`).catch(() => undefined)))).catch(() => undefined), 5 * 60_000);
   console.log(`publisher agents on http://127.0.0.1:${port}/pub  (${PUBLISHERS.map((p) => p.slug).join(", ")})  HSP ${settings.hspMode()} ${settings.hspUrl()}`);
 }

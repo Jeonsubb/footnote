@@ -246,12 +246,14 @@ interface InvoiceReply {
 }
 
 /** Step A. Locks a quote for what is owed to one source and checks everything. Signs nothing. */
-export function prepareSettlement(sourceId: Hex): Promise<PaymentIntent> {
+export function prepareSettlement(sourceId: Hex, opts: { flushed?: boolean } = {}): Promise<PaymentIntent> {
   return withLock(`source:${sourceId.toLowerCase()}`, async () => {
-    const publishers = await discoverPublishers(true); // fresh ledger read: payTo may have changed
+    // fresh ledger read: payTo may have changed; a paused or retired source is still owed what it is owed
+    const publishers = await discoverPublishers(true, { forSettling: true });
     const pub = publishers.find((p) => p.sourceId.toLowerCase() === sourceId.toLowerCase());
     if (!pub) throw new HttpError(404, "this source is not trusted, not registered, or its agent is unreachable");
     const payer = payerAddress();
+    if (!opts.flushed) await beforePrepare(pub.sourceId); // queued records go on the ledger before the tab is read
     await settleReleased(pub.sourceId); // before the tab is read: a rejection changes what is owed
     const tab = await tabOf(payer, pub.sourceId);
     const amount = tab.due - tab.reported;
@@ -397,9 +399,10 @@ export function approveIntent(id: string): Promise<PaymentIntent> {
       move(id, ["review"], "expired", { note: "this order is already reported as paid on the ledger" });
       throw new HttpError(409, "this order is already reported as paid; prepare the payment again", { intentId: id });
     }
-    // what is owed must still be what was quoted: a report made elsewhere since prepare is not paid again
+    // what is owed must still be at least what was quoted: a report made elsewhere since prepare is not paid again,
+    // while a citation recorded in between only means more stays owed after this payment (design 004, review change 13)
     const tab = await tabOf(i.payer, i.sourceId);
-    if (tab.due - tab.reported !== i.amount) {
+    if (tab.due - tab.reported < i.amount) {
       move(id, ["review"], "expired", { note: "the amount owed on the ledger changed after the quote" });
       throw new HttpError(409, "the amount owed changed; prepare the payment again", { intentId: id });
     }
@@ -617,7 +620,7 @@ export function advanceIntent(id: string): Promise<PaymentIntent> {
         const st = await getSettlement(i.settlementId!);
         if (st.status === 2) return move(id, ["reported"], "confirmed");
         if (st.status === 3) return move(id, ["reported"], "disputed", { disputeKind: "publisher", note: "the publisher rejected the report although the transfer is on-chain" });
-        const pub = (await discoverPublishers()).find((p) => p.sourceId === i.sourceId);
+        const pub = (await discoverPublishers(false, { forSettling: true })).find((p) => p.sourceId === i.sourceId && p.reachable);
         if (!pub) {
           patch(id, { note: "the publisher's agent cannot be reached to confirm; it will be asked again" });
           return getIntent(id);
@@ -746,4 +749,75 @@ export function settlementsView() {
   const legacyFile = resolve(paths.var, "settlements.json");
   const legacy = existsSync(legacyFile) ? ((JSON.parse(readFileSync(legacyFile, "utf8"), reviver) as { list?: Record<string, unknown>[] }).list ?? []) : [];
   return [...rows, ...legacy];
+}
+
+// ---------------------------------------------------------------------------------------------
+// One approval for many payments (design 004, E). Each payment is still prepared, approved and
+// submitted by the single-payment functions above, with every check they make; these only walk a
+// list a person has seen, one payment after another, and report what happened to each.
+
+export interface BatchOutcome {
+  id?: string;
+  slug?: string;
+  publisher?: string;
+  ok: boolean;
+  state?: IntentState;
+  error?: string;
+  intentId?: string;
+}
+
+const outcomeOf = (e: unknown): Pick<BatchOutcome, "error" | "intentId"> => ({
+  error: e instanceof HttpError ? e.message : brief(e, "failed"),
+  intentId: e instanceof HttpError && typeof e.extra?.intentId === "string" ? e.extra.intentId : undefined,
+});
+
+/** Hook run before a source's tab is read for a payment (batched citation records are flushed here). */
+let beforePrepare: (sourceId: Hex) => Promise<void> = async () => undefined;
+export function setBeforePrepare(fn: (sourceId: Hex) => Promise<void>): void {
+  beforePrepare = fn;
+}
+
+/** Prepares a payment for every publisher that is owed at least the minimum. Signs nothing. */
+export async function prepareAll(): Promise<{ prepared: PaymentIntent[]; skipped: BatchOutcome[] }> {
+  const prepared: PaymentIntent[] = [];
+  const skipped: BatchOutcome[] = [];
+  for (const pub of await discoverPublishers(true, { forSettling: true })) {
+    try {
+      await beforePrepare(pub.sourceId);
+      const tab = await tabOf(payerAddress(), pub.sourceId);
+      if (tab.due - tab.reported < settings.minSettlement()) continue;
+      prepared.push(await prepareSettlement(pub.sourceId, { flushed: true }));
+    } catch (e) {
+      skipped.push({ slug: pub.slug, publisher: pub.name, ok: false, ...outcomeOf(e) });
+    }
+  }
+  return { prepared, skipped };
+}
+
+/** Approves exactly the listed intents, in order. Each one is checked again as a single approval is. */
+export async function approveMany(ids: string[]): Promise<BatchOutcome[]> {
+  const out: BatchOutcome[] = [];
+  for (const id of [...new Set(ids)]) {
+    try {
+      const i = await approveIntent(id);
+      out.push({ id, slug: i.slug, publisher: i.publisher, ok: true, state: i.state });
+    } catch (e) {
+      out.push({ id, ok: false, state: intents.get().list.find((x) => x.id === id)?.state, ...outcomeOf(e) });
+    }
+  }
+  return out;
+}
+
+/** Submits exactly the listed signed intents, in order. */
+export async function submitMany(ids: string[]): Promise<BatchOutcome[]> {
+  const out: BatchOutcome[] = [];
+  for (const id of [...new Set(ids)]) {
+    try {
+      const i = await submitIntent(id);
+      out.push({ id, slug: i.slug, publisher: i.publisher, ok: true, state: i.state });
+    } catch (e) {
+      out.push({ id, ok: false, state: intents.get().list.find((x) => x.id === id)?.state, ...outcomeOf(e) });
+    }
+  }
+  return out;
 }

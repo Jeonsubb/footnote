@@ -3,7 +3,7 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import type { Hex } from "viem";
 import { envOpt, writeEnv } from "../src/shared/config.ts";
 
-const names = ["DEPLOYER_KEY", "PAYER_KEY", "PUB1_KEY", "PUB2_KEY", "PUB3_KEY"];
+const names = ["DEPLOYER_KEY", "PAYER_KEY", "PUB1_KEY", "PUB2_KEY", "PUB3_KEY", "PUB4_KEY", "PUB5_KEY", "PUB6_KEY"];
 const fresh: Record<string, string> = {};
 for (const n of names) if (!envOpt(n)) fresh[n] = generatePrivateKey();
 if (Object.keys(fresh).length) writeEnv(fresh);

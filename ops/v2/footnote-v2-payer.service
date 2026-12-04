@@ -1,0 +1,15 @@
+[Unit]
+Description=Footnote v2 payer (design 004, beside the v1 demo)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/footnote-v2
+ExecStart=/usr/bin/node --max-old-space-size=160 --import tsx src/payer/server.ts
+Restart=always
+RestartSec=3
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=multi-user.target

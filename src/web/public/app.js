@@ -1,4 +1,4 @@
-import { mountField } from "/bg.js";
+import { mountField } from "./bg.js";
 
 const view = document.getElementById("view");
 let status = null;
@@ -19,7 +19,8 @@ async function api(path, opts, retried = false) {
   const headers = { "content-type": "application/json" };
   const token = sessionStorage.getItem("operatorToken");
   if (opts && token) headers["x-operator-token"] = token;
-  const res = await fetch(path, opts && { method: "POST", headers, body: JSON.stringify(opts.body ?? {}) });
+  // relative, so the app also works under a path prefix (the v2 deployment runs at /v2/)
+  const res = await fetch(path.replace(/^\//, ""), opts && { method: "POST", headers, body: JSON.stringify(opts.body ?? {}) });
   const body = await res.json().catch(() => ({}));
   if (res.status === 401 && opts && !retried) {
     const given = window.prompt("Operator token (moving money needs the operator):");
@@ -61,12 +62,22 @@ const CHECKS = [
 ];
 const checkLine = (c) =>
   `<span class="checkline">${CHECKS.map(([k, label, full]) => `<span class="${c[k] ? "ok" : "no"}" title="${full}">${c[k] ? "✓" : "✗"} ${label}</span>`).join("")}</span>`;
+const KIND_TEXT = { code: "code", transcript: "transcript", data: "data row" };
+const kindBadge = (c) => (c.kind && c.kind !== "text" ? `<span class="kind">${KIND_TEXT[c.kind] ?? esc(c.kind)}${c.loc ? ` · ${esc(c.loc)}` : ""}</span>` : c.loc ? `<span class="kind">${esc(c.loc)}</span>` : "");
 const modeText = (a) => (a.mode === "llm" ? `written by ${esc(a.model)}` : a.note ? esc(a.note) : "no model key configured: the answer quotes passages directly");
 const answerTotal = (a) => a.total ?? String(a.charges.reduce((s, c) => s + BigInt(c.amount), 0n));
 
+/** How a charge reached the ledger: one transaction, a batch (with its public file), a claim, or still queued. */
+function recordCell(c) {
+  if (c.queued) return '<span class="tag wait">queued for the next batch</span>';
+  if (c.batch) return `${tx(c.batch.tx)} <span class="small">batch #${c.batch.id} · <a href="api/batches/${esc(c.batch.root)}" target="_blank" rel="noopener">file</a></span>`;
+  if (c.recordTx) return tx(c.recordTx);
+  return `<span class="tag no">failed</span> <span class="small">${esc(c.error)}</span>`;
+}
+
 /** The answer with its footnotes in the margin, each next to the sentence it supports. */
 function answerHtml(a, { full = false } = {}) {
-  const recorded = new Set(a.charges.filter((c) => c.recordTx).map((c) => c.sourceId)); // sources whose citations are on the ledger
+  const recorded = new Set(a.charges.filter((c) => c.recordTx || c.queued).map((c) => c.sourceId)); // sources whose citations are on the ledger or queued for the next batch
   const price = new Map(a.charges.map((c) => [c.sourceId, c.pricePerCitation]));
   let n = 0;
   const lines = a.sentences
@@ -77,10 +88,11 @@ function answerHtml(a, { full = false } = {}) {
         .map(({ c, n }) => {
           const paid = c.billable && recorded.has(c.sourceId);
           const fee = c.billable ? (paid ? usd(price.get(c.sourceId)) : "recording failed") : "not charged";
+          const quote = c.kind === "code" ? `<pre class="quote code">${esc(c.quote)}</pre>` : `<div class="quote">${esc(c.quote)}</div>`;
           return `<div class="note${paid ? "" : " unpaid"}" id="note-${n}">
             <div class="note-head"><span class="n">${n}</span><a class="src" href="${esc(c.url)}" target="_blank" rel="noopener">${esc(c.publisher)}</a><span class="fee">${fee}</span></div>
-            <div class="quote">${esc(c.quote)}</div>
-            <div class="note-meta">${checkLine(c)}<span>#${c.index}</span></div>
+            ${quote}
+            <div class="note-meta">${checkLine(c)}<span>#${c.index}</span>${kindBadge(c)}</div>
           </div>`;
         })
         .join("");
@@ -100,7 +112,8 @@ function answerHtml(a, { full = false } = {}) {
     : "";
   const charges = a.charges.length
     ? `<div class="table-scroll"><table class="charges"><thead><tr><th>Owed for this answer</th><th class="num">Citations</th><th class="num">Price</th><th class="num">Amount</th><th>Recorded on HSK Chain</th></tr></thead><tbody>
-        ${a.charges.map((c) => `<tr><td>${esc(c.publisher)}</td><td class="num">${c.count}</td><td class="num">${usd(c.pricePerCitation)}</td><td class="num">${usd(c.amount)}</td><td>${c.recordTx ? tx(c.recordTx) : `<span class="tag no">failed</span> <span class="small">${esc(c.error)}</span>`}</td></tr>`).join("")}
+        ${a.charges.map((c) => `<tr><td>${esc(c.publisher)}${c.mode === "claim" ? `<div class="small">accepted claim #${c.claimId}</div>` : ""}</td><td class="num">${c.count}</td><td class="num">${usd(c.pricePerCitation)}</td><td class="num">${usd(c.amount)}</td><td>${recordCell(c)}</td></tr>`).join("")}
+        ${(a.reads ?? []).map((r) => `<tr class="reads"><td>${esc(r.publisher)}<div class="small">reading, against a signed receipt</div></td><td class="num">${plural(r.passages, "passage")}</td><td class="num">${usd(r.readPrice)}</td><td class="num">${usd(r.amount)}</td><td><span class="tag wait">queued for the reads record</span></td></tr>`).join("")}
       </tbody></table></div>`
     : `<p class="msg">No citation passed all three checks, so this answer owes nothing.</p>`;
   return `<div class="card answer">
@@ -116,14 +129,15 @@ function answerHtml(a, { full = false } = {}) {
 function flowHtml(a, ledger) {
   const cited = a.citations.length;
   const passed = a.citations.filter((c) => c.proofOk && c.quoteOk && c.supportOk).length;
-  const failed = a.charges.filter((c) => !c.recordTx);
+  const failed = a.charges.filter((c) => !c.recordTx && !c.queued);
+  const queuedN = a.charges.filter((c) => c.queued).length;
   const rows = ledger.filter((r) => a.charges.some((c) => c.sourceId === r.sourceId));
   const open = rows.filter((r) => BigInt(r.outstanding ?? r.tab.due) > 0n);
   const step = (state, label, value, sub = "") => `<li class="step ${state}"><span class="step-label">${label}</span><span class="step-value">${value}</span>${sub ? `<span class="step-sub">${sub}</span>` : ""}</li>`;
   return `<ol class="flow">
     ${step(cited ? "done" : "idle", "Cited", plural(cited, "citation"))}
     ${step(!cited ? "idle" : passed === cited ? "done" : passed ? "part" : "fail", "Checked", `${passed} of ${cited} passed`)}
-    ${step(!a.charges.length ? "idle" : failed.length ? "fail" : "done", "Recorded on HSK Chain", !a.charges.length ? "nothing to record" : failed.length ? `${failed.length} failed` : a.charges.map((c) => `<span class="hash">${tx(c.recordTx)}</span>`).join(""))}
+    ${step(!a.charges.length ? "idle" : failed.length ? "fail" : queuedN ? "part" : "done", "Recorded on HSK Chain", !a.charges.length ? "nothing to record" : failed.length ? `${failed.length} failed` : queuedN ? "queued for the next batch" : a.charges.map((c) => `<span class="hash">${tx(c.recordTx)}</span>`).join(""))}
     ${step(!a.charges.length ? "idle" : !rows.length ? "idle" : open.length ? "part" : "done", "Paid through HSP", !a.charges.length ? "nothing owed" : !rows.length ? "unknown" : open.length ? "awaiting payment" : "publisher tab settled", open.map((r) => esc(r.name)).join(", "))}
   </ol>`;
 }
@@ -271,14 +285,109 @@ function closePanel() {
   panel.onClose?.();
 }
 document.addEventListener("keydown", (e) => e.key === "Escape" && closePanel());
-window.addEventListener("hashchange", () => panel.intent && closePanel());
+// ---------------------------------------------------------------------------------------------
+// Paying everything owed at once (design 004, E): the agent prepares one payment per publisher, the
+// person sees every recipient, payer and amount in one list, and approves and submits the list.
+// Each payment is still prepared, checked, signed and followed on its own.
+const batch = { list: [], skipped: [], results: new Map(), busy: false, msg: "", err: false, poll: 0, onClose: null };
+
+function batchHtml() {
+  const list = batch.list;
+  const total = list.reduce((s, i) => s + BigInt(i.tokenTotalRaw), 0n);
+  const debt = list.reduce((s, i) => s + BigInt(i.amount), 0n);
+  const inReview = list.filter((i) => i.state === "review");
+  const signed = list.filter((i) => i.state === "signed");
+  const tok = list[0]?.token;
+  const row = (i) => {
+    const r = batch.results.get(i.id);
+    const bad = i.checks.filter((c) => c.ok === false).length;
+    return `<li class="batch-row">
+      <div class="batch-main"><b>${esc(i.publisher)}</b><span class="small">${addr(i.payTo)} · ${i.checks.length - bad} of ${i.checks.length} checks passed</span>${r && !r.ok ? `<span class="small err">${esc(r.error)}</span>` : ""}</div>
+      <div class="batch-amt"><span class="mono">${tokenAmount(i.tokenTotalRaw, i.token)}</span><span class="small">debt ${usd(i.amount)}</span></div>
+      <div>${stateTag(i.state)}</div></li>`;
+  };
+  const actions = batch.busy
+    ? `<span class="small">working…</span>`
+    : inReview.length
+      ? `<button data-batch="approve">Approve and sign ${plural(inReview.length, "payment")}</button>`
+      : signed.length
+        ? `<button data-batch="submit">Submit ${plural(signed.length, "payment")}</button>`
+        : `<button class="plain" data-close>Close</button>`;
+  return `<header class="panel-head"><div><div class="small">Pay everything owed</div><h2 id="panel-title">${plural(list.length, "payment")}${tok ? ` · ${tokenAmount(total, tok)}` : ""}</h2></div><button class="icon" data-close aria-label="Close">×</button></header>
+    <div class="panel-body">
+      <p class="small">Payer ${status ? addr(status.payer?.address ?? list[0]?.payer) : ""} · debts ${usd(debt)}. Every recipient below is the payTo registered on the ledger, and every amount is what the ledger says is owed. Approving signs each one separately.</p>
+      <ul class="batch">${list.map(row).join("") || '<li class="small">Nothing was prepared.</li>'}</ul>
+      ${batch.skipped.length ? `<h3>Not prepared</h3><ul class="checklist">${batch.skipped.map((k) => `<li class="no"><span class="mark">–</span><div>${esc(k.publisher)}<div class="small">${esc(k.error)}</div></div></li>`).join("")}</ul>` : ""}
+    </div>
+    <footer class="panel-foot"><div class="panel-actions">${actions}</div><p class="msg${batch.err ? " err" : ""}" id="batch-msg">${esc(batch.msg)}</p></footer>`;
+}
+
+function renderBatch() {
+  const root = document.querySelector("#panel-root .panel");
+  if (!root) return;
+  root.innerHTML = batchHtml();
+  root.querySelectorAll("[data-close]").forEach((el) => el.addEventListener("click", closeBatch));
+  root.querySelectorAll("[data-batch]").forEach((btn) => btn.addEventListener("click", () => batchAct(btn.dataset.batch)));
+  clearTimeout(batch.poll);
+  if (batch.list.some((i) => MOVING.includes(i.state))) batch.poll = setTimeout(reloadBatch, 3000);
+}
+
+async function reloadBatch() {
+  const all = await api("/api/settle/intents").catch(() => null);
+  if (!all || !document.querySelector("#panel-root .panel")) return;
+  const before = batch.list.map((i) => i.state).join();
+  batch.list = batch.list.map((i) => all.find((x) => x.id === i.id) ?? i);
+  renderBatch();
+  if (batch.list.map((i) => i.state).join() !== before) batch.onClose?.();
+}
+
+async function batchAct(kind) {
+  const ids = batch.list.filter((i) => i.state === (kind === "approve" ? "review" : "signed")).map((i) => i.id);
+  batch.busy = true;
+  batch.err = false;
+  batch.msg = kind === "approve" ? "Signing each payment and handing it to the gateway…" : "Submitting each payment…";
+  renderBatch();
+  try {
+    const r = await api(`/api/settle/${kind}-all`, { body: { ids } });
+    for (const x of r.results) batch.results.set(x.id, x);
+    const failed = r.results.filter((x) => !x.ok).length;
+    batch.msg = failed ? `${plural(failed, "payment")} did not go through; see the reason next to it.` : "";
+    batch.err = failed > 0;
+  } catch (e) {
+    batch.err = true;
+    batch.msg = e.message;
+  }
+  batch.busy = false;
+  await reloadBatch();
+}
+
+function openBatch(prepared, skipped, onClose) {
+  Object.assign(batch, { list: prepared, skipped, results: new Map(), busy: false, msg: "", err: false, onClose });
+  document.body.classList.add("panel-open");
+  const root = document.getElementById("panel-root");
+  root.innerHTML = '<div class="scrim"></div><aside class="panel" role="dialog" aria-modal="true" aria-labelledby="panel-title"></aside>';
+  root.querySelector(".scrim").addEventListener("click", closeBatch);
+  renderBatch();
+}
+
+function closeBatch() {
+  clearTimeout(batch.poll);
+  batch.list = [];
+  document.getElementById("panel-root").innerHTML = "";
+  document.body.classList.remove("panel-open");
+  batch.onClose?.();
+}
+
+window.addEventListener("hashchange", () => (panel.intent ? closePanel() : document.querySelector("#panel-root .panel") && closeBatch()));
 
 // ---------------------------------------------------------------------------------------------
 // Settlements page: how much is owed and paid, what is waiting for a person, and every payment so far.
 const sum = (xs) => xs.reduce((s, x) => s + BigInt(x), 0n);
 // Payments made through the real HSP gateway and confirmed by the publisher. Early test payments
 // through the local simulator are on the ledger too, but are not counted here.
-const hspPaid = (sets) => sets.filter((s) => s.hspMode === "real" && s.status === "confirmed");
+// On a deployment that runs against the simulator (v2), its own payments are counted and labelled as such.
+const hspPaid = (sets) => sets.filter((s) => s.hspMode === (status?.hsp?.mode === "real" ? "real" : "sim") && s.status === "confirmed");
+const paidLabel = () => (status?.hsp?.mode === "real" ? "Paid through HSP" : "Paid through the HSP simulator");
 const pct = (part, whole) => (whole > 0n ? Number((part * 10000n) / whole) / 100 : 0);
 
 function tabBar(r) {
@@ -287,6 +396,35 @@ function tabBar(r) {
   return `<div class="tabbar" title="${usd(paid)} paid${reported > 0n ? `, ${usd(reported)} reported` : ""}, ${usd(due - reported)} owed">
     <span class="seg paid" style="width:${pct(paid, total)}%"></span><span class="seg reported" style="width:${pct(reported, total)}%"></span>
   </div><div class="small">${usd(paid)} of ${usd(total)} paid</div>`;
+}
+
+/** Claims against this agent, with accept and refute for the operator. */
+async function claimsInto(el, reload) {
+  const list = await api("/api/claims").catch(() => []);
+  if (!el || !list.length) return;
+  el.innerHTML = `<h2>Claims against this agent</h2><div class="card"><p class="small">A publisher filed these on the ledger: one of the agent's answers used passages it did not record. Accepting records them at the price stored in the claim; refuting puts a reason on the ledger. A passage already recorded in a batch is never paid twice.</p>
+    <table class="tabs"><thead><tr><th>Claim</th><th>Answer</th><th class="num">Passages</th><th class="num">Amount</th><th></th></tr></thead><tbody>${list
+      .map((c) => `<tr><td>#${c.id}<div class="small">${esc(c.status)}</div></td><td>${c.question ? `<a href="#/a/${c.answerId}">${esc(c.question)}</a>` : `<span class="mono">${short(c.answerId)}</span>`}${c.recorded.length ? `<div class="small">already recorded: ${c.recorded.map((r) => `#${r.index} (${esc(r.how)})`).join(", ")}</div>` : ""}</td><td class="num">${c.indexes.map((i) => `#${i}`).join(", ")}</td><td class="num">${usd(BigInt(c.price) * BigInt(c.indexes.length))}</td><td>${c.status === "open" ? `<button class="plain" data-claim="accept" data-id="${c.id}">Accept</button> <button class="plain" data-claim="refute" data-id="${c.id}">Refute</button>` : ""}</td></tr>`)
+      .join("")}</tbody></table><p class="msg" id="claim-msg"></p></div>`;
+  el.querySelectorAll("[data-claim]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      const msg = document.getElementById("claim-msg");
+      const refute = btn.dataset.claim === "refute";
+      const reason = refute ? window.prompt("Reason for refuting (leave empty to use the batch that already recorded it):") ?? null : "";
+      if (reason === null) return;
+      btn.disabled = true;
+      msg.className = "msg";
+      msg.textContent = refute ? "Refuting on the ledger…" : "Accepting: recording the passages on the ledger…";
+      try {
+        await api(`/api/claims/${btn.dataset.id}/${btn.dataset.claim}`, { body: refute ? { reason } : {} });
+        reload();
+      } catch (e) {
+        msg.className = "msg err";
+        msg.textContent = e.message;
+        btn.disabled = false;
+      }
+    }),
+  );
 }
 
 async function settlementsView() {
@@ -301,15 +439,33 @@ async function settlementsView() {
     const busy = new Set(open.map((i) => i.sourceId));
     body.innerHTML = `<div class="stats">
         <div><span class="stat-label">Owed now</span><span class="stat-value">${usd(sum(rows.map((r) => r.outstanding)))}</span></div>
-        <div><span class="stat-label">Paid through HSP</span><span class="stat-value">${usd(sum(hspPaid(sets).map((x) => x.amount)))}</span><span class="small">${plural(hspPaid(sets).length, "payment")}, confirmed by publishers</span></div>
+        <div><span class="stat-label">${paidLabel()}</span><span class="stat-value">${usd(sum(hspPaid(sets).map((x) => x.amount)))}</span><span class="small">${plural(hspPaid(sets).length, "payment")}, confirmed by publishers</span></div>
         <div><span class="stat-label">Waiting for you</span><span class="stat-value">${open.length}</span></div>
       </div>
       ${open.length ? `<h2>Waiting for you</h2><div class="card list">${open.map((i) => `<div class="list-row"><div><div class="src">${esc(i.publisher)}</div><div class="small">${usd(i.amount)} · ${tokenAmount(i.tokenTotalRaw, i.token)}</div></div>${stateTag(i.state)}<button class="plain" data-open="${esc(i.id)}">Review</button></div>`).join("")}</div>` : ""}
-      <h2>Publishers</h2>
+      <div class="h2row"><h2>Publishers</h2>${rows.some((r) => BigInt(r.outstanding) >= BigInt(status.policy?.minSettlement ?? 10000) || r.queued?.citations || r.queued?.reads) ? '<button id="pay-all">Pay everything owed</button>' : ""}</div>
       <div class="card"><table class="tabs"><thead><tr><th>Publisher</th><th class="num">Price</th><th class="num">Citations</th><th>Paid</th><th class="num">Owed now</th><th></th></tr></thead><tbody>
-        ${rows.map((r) => `<tr><td>${esc(r.name)}<div class="small">pays to ${addr(r.payTo)}</div></td><td class="num">${usd(r.pricePerCitation)}</td><td class="num">${r.tab.citations}</td><td class="bar-cell">${tabBar(r)}</td><td class="num">${usd(r.outstanding)}</td><td class="num">${busy.has(r.sourceId) ? '<span class="small">in progress</span>' : BigInt(r.outstanding) > 0n ? `<button class="plain" data-prepare="${r.sourceId}">Pay</button>` : ""}</td></tr>`).join("")}
+        ${rows.map((r) => `<tr><td>${esc(r.name)}<div class="small">pays to ${addr(r.payTo)}</div></td><td class="num">${usd(r.pricePerCitation)}</td><td class="num">${r.tab.citations}</td><td class="bar-cell">${tabBar(r)}</td><td class="num">${r.queued?.citations || r.queued?.reads ? `<div class="small">${r.queued.citations} citations, ${r.queued.reads} reads queued</div>` : ""}${usd(r.outstanding)}</td><td class="num">${busy.has(r.sourceId) ? '<span class="small">in progress</span>' : BigInt(r.outstanding) > 0n ? `<button class="plain" data-prepare="${r.sourceId}">Pay</button>` : ""}</td></tr>`).join("")}
       </tbody></table><p id="settle-msg" class="msg"></p></div>
-      ${settlementsHtml(sets)}`;
+      ${settlementsHtml(sets)}
+      <div id="claims"></div>`;
+    claimsInto(document.getElementById("claims"), load);
+    document.getElementById("pay-all")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      const msg = document.getElementById("settle-msg");
+      btn.disabled = true;
+      msg.className = "msg";
+      msg.textContent = "Preparing one payment per publisher and checking each against the ledger and the gateway…";
+      try {
+        const r = await api("/api/settle/prepare-all", { body: {} });
+        msg.textContent = "";
+        openBatch(r.prepared, r.skipped, load);
+      } catch (e) {
+        msg.className = "msg err";
+        msg.textContent = e.message;
+      }
+      btn.disabled = false;
+    });
     body.querySelectorAll("[data-open]").forEach((btn) => btn.addEventListener("click", () => openPanel(open.find((i) => i.id === btn.dataset.open), load)));
     body.querySelectorAll("[data-prepare]").forEach((btn) =>
       btn.addEventListener("click", async () => {
@@ -353,7 +509,7 @@ async function askView() {
       </div>
     </section>
     <div id="latest"></div>
-    <div class="stats" id="home-stats"><div><span class="stat-label">Citations recorded</span><span class="stat-value">–</span></div><div><span class="stat-label">Paid through HSP</span><span class="stat-value">–</span></div><div><span class="stat-label">Publishers</span><span class="stat-value">–</span></div></div>
+    <div class="stats" id="home-stats"><div><span class="stat-label">Citations recorded</span><span class="stat-value">–</span></div><div><span class="stat-label">${paidLabel()}</span><span class="stat-value">–</span></div><div><span class="stat-label">Publishers</span><span class="stat-value">–</span></div></div>
     <div class="row"><h2>Recent answers</h2></div>
     <div class="card list" id="recent"><p class="msg">Loading…</p></div>
     <div class="row"><h2>How it works</h2><a class="more" href="#/how">Read the details</a></div>
@@ -417,18 +573,19 @@ async function receiptView(id) {
     ${flowHtml(a, ledger)}
     ${answerHtml(a, { full: true })}
     <details class="details"><summary>Technical details</summary>
-      <dl class="kv"><dt>Answer id</dt><dd class="mono">${esc(a.id)}</dd>${a.payer ? `<dt>Paying agent</dt><dd>${addr(a.payer)}</dd>` : ""}
+      <dl class="kv"><dt>Answer id</dt><dd class="mono">${esc(a.id)}</dd>${a.payer ? `<dt>Paying agent</dt><dd>${addr(a.payer)}</dd>` : ""}${a.signature ? `<dt>Payer's signature over the id</dt><dd class="mono">${esc(short(a.signature))}</dd>` : ""}
         <dt>Support checks</dt><dd>${[...a.citations].sort((x, y) => x.sentence - y.sentence).map((c, i) => `<div><span class="n">${i + 1}</span> ${esc(c.supportBy || "not run")}${c.reason ? `, ${esc(c.reason)}` : ""}</div>`).join("")}</dd></dl>
       ${access}
     </details>
     <div class="row"><h2>Publisher audit</h2><button class="plain" id="audit">Ask publishers to audit</button></div>
-    <div class="card"><p class="small" style="margin:0">Each publisher compares the published answer with its own content, reports any passage the answer reproduces that the agent did not record, and says for how many of the reproduced passages it holds the agent\'s signed receipt.</p><div id="audit-out"></div></div>`;
+    <div class="card"><p class="small" style="margin:0">Each publisher checks the payer's signature over this answer, compares the answer with its own content, reports any passage the answer uses that the agent did not record (on its own or in a batch), and says for how many of them it holds the agent\'s signed receipt. It also looks for sentences that restate a passage the agent signed for without its wording; that finding is the publisher's own and is not charged.</p><div id="audit-out"></div></div>`;
   document.getElementById("audit").addEventListener("click", async (ev) => {
     ev.currentTarget.disabled = true;
     const out = document.getElementById("audit-out");
     out.innerHTML = '<p class="msg">Asking…</p>';
     try {
       const rows = await api(`/api/answers/${id}/audit`, { body: {} });
+      const para = (r) => (r.paraphrased === undefined ? "" : r.paraphrased === null ? `<div class="small">paraphrase not checked: ${esc(r.paraphraseNote ?? "")}</div>` : r.paraphrased.length ? `<div class="small">restated without its wording (publisher-side finding): ${r.paraphrased.map((x) => `#${x.index}`).join(", ")}</div>` : `<div class="small">${esc(r.paraphraseNote ?? "")}</div>`);
       const basis = (r) => (r.basis === "ledger" ? "recomputed the answer id and read the recorded citations from the ledger" : r.basis === "caller" ? "compared with the list of recorded citations this agent sent (an answer from before the ledger form)" : "");
       const signed = (r) => {
         const n = (r.passages ?? []).filter((p) => p.issuedAt !== null).length;
@@ -440,7 +597,7 @@ async function receiptView(id) {
         if (r.payerMatches === false) return `<span class="tag no">recorded by another address</span><div class="small mono">${esc(r.payer ?? "nobody")}</div>`;
         return r.ok ? '<span class="tag ok">nothing unrecorded</span>' : `<span class="tag no">${r.unrecorded.length} unrecorded</span><div class="small">${r.unrecorded.map((u) => `passage #${u.index}: ${esc(u.preview)}`).join("<br>")}</div>`;
       };
-      out.innerHTML = `<div class="table-scroll"><table class="audit"><thead><tr><th>Publisher</th><th class="num">Reproduced in the answer</th><th class="num">Of those, recorded</th><th>Result</th></tr></thead><tbody>${rows.map((r) => `<tr><td>${esc(r.publisher)}<div class="small">${esc(basis(r))}</div></td><td class="num">${(r.reproduced ?? []).length}<div class="small">${signed(r)}</div></td><td class="num">${r.recordedByPublisher ?? ""}</td><td>${verdict(r)}</td></tr>`).join("")}</tbody></table></div>`;
+      out.innerHTML = `<div class="table-scroll"><table class="audit"><thead><tr><th>Publisher</th><th class="num">Reproduced in the answer</th><th class="num">Of those, recorded</th><th>Result</th></tr></thead><tbody>${rows.map((r) => `<tr><td>${esc(r.publisher)}<div class="small">${esc(basis(r))}</div></td><td class="num">${(r.reproduced ?? []).length}<div class="small">${signed(r)}</div></td><td class="num">${r.recordedByPublisher ?? ""}</td><td>${verdict(r)}${para(r)}</td></tr>`).join("")}</tbody></table></div>`;
     } catch (e) {
       out.innerHTML = `<p class="msg err">${esc(e.message)}</p>`;
     }
@@ -491,19 +648,54 @@ async function publishersView() {
     <div class="pubs">${rows
       .map(
         (r) => `<article class="card pub">
-        <div class="pub-head"><h2>${esc(r.name)}</h2><a class="more" href="${esc(r.agentUrl)}/terms" target="_blank" rel="noopener">Agent terms</a></div>
+        <div class="pub-head"><h2>${esc(r.name)}</h2><a class="more" href="#/publisher/${esc(r.slug)}">Dashboard</a></div>
+        <div class="kinds">${(r.kinds ?? []).map((k) => `<span class="kind">${esc(KIND_TEXT[k] ?? k)}</span>`).join("")}${r.retired ? '<span class="tag no">retired</span>' : r.active === false ? '<span class="tag wait">paused</span>' : ""}</div>
         ${r.note ? `<p class="pub-note">${esc(r.note)}</p>` : ""}
-        <div class="pub-price"><span class="stat-value">${usd(r.pricePerCitation)}</span><span class="stat-label">per citation</span></div>
+        <div class="pub-price"><span class="stat-value">${usd(r.pricePerCitation)}</span><span class="stat-label">per citation${BigInt(r.pricePerRead ?? 0) > 0n ? ` · ${usd(r.pricePerRead)} per passage read` : ""}</span></div>
         <div class="pub-tab">${tabBar(r)}<div class="small">${plural(r.tab.citations, "citation")} · ${usd(r.outstanding)} owed now</div></div>
         <dl class="kv">
           <dt>Passages</dt><dd>${r.passageCount} <span class="small">content version ${r.version}</span></dd>
           <dt>Content root</dt><dd><span class="mono" title="${esc(r.contentRoot)}">${short(r.contentRoot)}</span></dd>
           <dt>Payout address</dt><dd>${addr(r.payTo)}</dd>
-          <dt>Agent</dt><dd><a class="mono" href="${esc(r.agentUrl)}" target="_blank" rel="noopener">${esc(r.agentUrl.replace(/^https?:\/\//, ""))}</a></dd>
+          <dt>Agent</dt><dd><a class="mono" href="${esc(r.agentUrl)}/terms" target="_blank" rel="noopener">${esc(r.agentUrl.replace(/^https?:\/\//, ""))}</a></dd>
+          ${r.bond !== undefined ? `<dt>Bond</dt><dd>${(Number(r.bond) / 1e18).toFixed(3)} HSK <span class="small">locked while registered</span></dd>` : ""}
         </dl>
       </article>`,
       )
       .join("")}</div>`;
+}
+
+/** One publisher's view: what of its content was cited and read, what it is owed and paid, its batches and claims. */
+async function publisherView(slug) {
+  const d = await api(`/api/publishers/${encodeURIComponent(slug)}/stats`);
+  const t = d.tab ?? { citations: 0, batched: 0, reads: 0, due: 0, paid: 0, reported: 0 };
+  const owed = BigInt(t.due) - BigInt(t.reported);
+  const claimRow = (c) => `<tr><td>#${c.id}</td><td>${esc(c.question ?? short(c.answerId))}</td><td class="num">${c.indexes.map((i) => `#${i}`).join(", ")}</td><td class="num">${usd(c.price)}</td><td><span class="tag ${c.status === "accepted" ? "ok" : c.status === "open" ? "wait" : "no"}">${esc(c.status)}</span></td></tr>`;
+  view.innerHTML = `<p class="crumb"><a href="#/publishers">Publishers</a><span>/</span>${esc(d.name)}</p>
+    <h1>${esc(d.name)}</h1>
+    <p class="lead">What the answering agent cited and read of this publisher's content, what it owes and what it paid. Everything below comes from the agent's published answers and the ledger.</p>
+    <div class="stats stats4">
+      <div><span class="stat-label">Citations recorded</span><span class="stat-value">${t.citations}</span><span class="small">${t.batched ? `${t.batched} in batches` : "each one proven on-chain"}</span></div>
+      <div><span class="stat-label">Passages read</span><span class="stat-value">${t.reads ?? 0}</span><span class="small">${BigInt(d.onChain?.pricePerRead ?? 0) > 0n ? `${usd(d.onChain.pricePerRead)} each` : "reading is free"}</span></div>
+      <div><span class="stat-label">Owed now</span><span class="stat-value">${usd(owed)}</span><span class="small">${d.queued.citations || d.queued.reads ? `${d.queued.citations} citations and ${d.queued.reads} reads queued` : "nothing queued"}</span></div>
+      <div><span class="stat-label">Paid</span><span class="stat-value">${usd(t.paid)}</span><span class="small">confirmed by this publisher</span></div>
+    </div>
+    <h2>Most cited passages</h2>
+    <div class="card">${d.passages.length ? `<table class="tabs"><thead><tr><th>Passage</th><th class="num">Cited</th><th>In answers to</th></tr></thead><tbody>${d.passages
+      .slice(0, 20)
+      .map((p) => `<tr><td><a href="${esc(p.url)}" target="_blank" rel="noopener">#${p.index}</a> ${kindBadge(p)}</td><td class="num">${p.cited}</td><td>${p.questions.map((q) => `<a href="#/a/${q.id}">${esc(q.question)}</a>`).join("<br>")}</td></tr>`)
+      .join("")}</tbody></table>` : '<p class="msg">Nothing of this publisher has been cited yet.</p>'}</div>
+    ${d.batches.length ? `<h2>Batches</h2><div class="card"><p class="small">Citations recorded in one transaction per batch. The publisher's agent checks every batch file against the root on the ledger.</p><ul class="plainlist">${d.batches.map((b) => `<li>batch #${b.id} · ${tx(b.tx)} · <a href="api/batches/${esc(b.root)}" target="_blank" rel="noopener">file</a> · <a href="${esc(d.onChain.uri)}/batches/${b.id}" target="_blank" rel="noopener">publisher's check</a></li>`).join("")}</ul></div>` : ""}
+    <h2>Claims</h2>
+    <div class="card">${d.claims.length ? `<table class="tabs"><thead><tr><th>Claim</th><th>Answer</th><th class="num">Passages</th><th class="num">Price</th><th>Status</th></tr></thead><tbody>${d.claims.map(claimRow).join("")}</tbody></table>` : '<p class="msg">No claims. A publisher files one on the ledger when an audit finds a passage the agent used without recording it.</p>'}</div>
+    <h2>Terms</h2>
+    <div class="card"><dl class="kv">
+      <dt>Price per citation</dt><dd>${usd(d.onChain.pricePerCitation)}</dd>
+      <dt>Price per passage read</dt><dd>${usd(d.onChain.pricePerRead ?? 0)}</dd>
+      <dt>Content</dt><dd>${d.onChain.passageCount} passages, version ${d.onChain.version} ${(d.terms?.kinds ?? []).map((k) => `<span class="kind">${esc(KIND_TEXT[k] ?? k)}</span>`).join("")}</dd>
+      <dt>Payout address</dt><dd>${addr(d.onChain.payTo)}</dd>
+      <dt>Billing</dt><dd>${esc(d.terms?.billing ?? "")}</dd>
+    </dl></div>`;
 }
 
 async function operatorView() {
@@ -537,7 +729,7 @@ async function route() {
   const hash = location.hash || "#/";
   stopField?.();
   stopField = null;
-  document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("on", (hash.startsWith("#/settlements") && a.dataset.nav === "settlements") || (hash.startsWith("#/p/") && a.dataset.nav === "settlements") || (hash.startsWith("#/publishers") && a.dataset.nav === "publishers") || (hash.startsWith("#/how") && a.dataset.nav === "how") || ((hash === "#/" || hash.startsWith("#/a/")) && a.dataset.nav === "ask")));
+  document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("on", (hash.startsWith("#/settlements") && a.dataset.nav === "settlements") || (hash.startsWith("#/p/") && a.dataset.nav === "settlements") || ((hash.startsWith("#/publishers") || hash.startsWith("#/publisher/")) && a.dataset.nav === "publishers") || (hash.startsWith("#/how") && a.dataset.nav === "how") || ((hash === "#/" || hash.startsWith("#/a/")) && a.dataset.nav === "ask")));
   try {
     status ??= await api("/api/status");
     const el = document.getElementById("status");
@@ -551,6 +743,7 @@ async function route() {
     else if (hash.startsWith("#/p/")) await resultView(hash.slice(4));
     else if (hash.startsWith("#/settlements")) await settlementsView();
     else if (hash.startsWith("#/publishers")) await publishersView();
+    else if (hash.startsWith("#/publisher/")) await publisherView(decodeURIComponent(hash.slice(12)));
     else if (hash.startsWith("#/how")) howView();
     else if (hash.startsWith("#/operator")) await operatorView();
     else await askView();

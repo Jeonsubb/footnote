@@ -1,5 +1,8 @@
 import { keccak256, stringToBytes, type Hex } from "viem";
 
+/** What a passage is cut from. Off-chain metadata only: the leaf on the ledger is the same for every kind. */
+export type ContentKind = "text" | "code" | "transcript" | "data";
+
 /** One citable unit of a source document. */
 export interface Passage {
   index: number;
@@ -7,6 +10,8 @@ export interface Passage {
   url: string; // where a reader can find the original
   text: string; // canonical text
   textHash: Hex;
+  kind?: ContentKind; // absent means "text"
+  loc?: string; // where in the document, for a reader: "lines 3-14", "01:05-01:12", "row 7"
 }
 
 /**

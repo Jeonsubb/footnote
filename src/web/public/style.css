@@ -347,3 +347,22 @@ dl.kv dd.mono { word-break: break-all; color: var(--body); }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }
 }
+
+/* pay everything owed */
+.h2row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.h2row h2 { margin-bottom: 12px; }
+ul.batch { list-style: none; margin: 14px 0 0; padding: 0; }
+.batch-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 14px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.batch-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.batch-amt { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
+.small.err { color: var(--no); }
+
+/* content kinds, dashboard */
+.kind { display: inline-block; font-size: 0.72rem; color: var(--sub); border: 1px solid var(--line-hi); border-radius: 5px; padding: 1px 6px; margin-left: 6px; white-space: nowrap; }
+.kinds { margin: -4px 0 10px; display: flex; gap: 6px; flex-wrap: wrap; }
+.kinds .kind { margin-left: 0; }
+pre.quote.code { font-family: "Geist Mono", ui-monospace, monospace; font-size: 0.78rem; white-space: pre-wrap; word-break: break-word; margin: 6px 0; }
+.stats.stats4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+ul.plainlist { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 6px; font-size: 0.9rem; }
+tr.reads td { color: var(--body); }
+@media (max-width: 720px) { .stats.stats4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

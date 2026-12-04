@@ -4,13 +4,16 @@
  * citations, checks every citation, records the proven ones on-chain, and settles what
  * it owes each publisher through HSP within a spending policy.
  */
-import { keccak256, stringToBytes, type Hex } from "viem";
+import type { Hex } from "viem";
 import { accountFromEnv } from "../chain/client.ts";
 import { withLedgerLock } from "../chain/lock.ts";
-import { answerPayerOf, getSource, recordCitations, tabOf, type SourceOnChain, type Tab } from "../chain/ledger.ts";
+import { getSource, recordCitations, tabOf, type SourceOnChain, type Tab } from "../chain/ledger.ts";
 import { HspClient } from "../hsp/client.ts";
-import { envOpt, settings } from "../shared/config.ts";
-import { answerIdOf } from "../shared/answer-id.ts";
+import { envInt, envOpt, settings } from "../shared/config.ts";
+import { answerIdOf, signAnswerId } from "../shared/answer-id.ts";
+import { passageHash } from "../shared/content.ts";
+import { ownerMatches, trustList } from "../shared/trust.ts";
+import { queueCitations, queueRead, recordMode } from "./batch.ts";
 import { JsonStore } from "../shared/store.ts";
 import { keepVerified, newReceiptNonce, normalizeIndexes, receiptDigest, signReceipt, type ReceiptFields, type ServedPassage } from "../shared/receipt.ts";
 import { canonical, relevance } from "../shared/text.ts";
@@ -25,6 +28,8 @@ export interface PublisherRef {
   note?: string;
   base: string; // URL of the publisher agent
   onChain: SourceOnChain;
+  reachable: boolean; // its agent answered with the registered source id (an unreachable one can still be paid what it is owed)
+  kinds: string[]; // kinds of content it serves, as its terms state them
 }
 
 export const payerAccount = () => accountFromEnv("PAYER_KEY");
@@ -47,28 +52,42 @@ export async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> 
 function resolveBase(uri: string): string {
   const override = envOpt("PUBLISHER_URL_OVERRIDE");
   if (!override) return uri;
-  const path = uri.replace(/^https?:\/\/[^/]+/, "");
+  let path = uri.replace(/^https?:\/\/[^/]+/, "");
+  // a deployment under a path prefix (v2 runs at /v2/) registers public URLs with the prefix; the local service has none
+  const prefix = envOpt("PUBLIC_PATH_PREFIX");
+  if (prefix && path.startsWith(`${prefix}/`)) path = path.slice(prefix.length);
   return `${override.replace(/\/$/, "")}${path}`;
 }
 
-let publisherCache: { at: number; list: PublisherRef[] } | undefined;
+const publisherCache = new Map<string, { at: number; list: PublisherRef[] }>();
 
 /**
- * Publishers come from the ledger, but only the sources the operator trusts: registration is
- * open to anyone, so an unknown source is never fetched from, cited or paid.
+ * Publishers come from the ledger, but only the sources the operator trusts, each with the owner the
+ * trust list pins: registration is open to anyone, so an unknown source (or a trusted id registered
+ * by someone else) is never fetched from, cited or paid.
+ *
+ * For reading, a source must be active and its agent must answer. For settling (`forSettling`), a
+ * trusted source that was paused or retired, or whose agent is down, is still listed: what it is
+ * owed stays payable (design 004, review change 14).
  */
-export async function discoverPublishers(force = false): Promise<PublisherRef[]> {
-  if (!force && publisherCache && Date.now() - publisherCache.at < 60_000) return publisherCache.list;
+export async function discoverPublishers(force = false, opts: { forSettling?: boolean } = {}): Promise<PublisherRef[]> {
+  const key = opts.forSettling ? "settle" : "read";
+  const cached = publisherCache.get(key);
+  if (!force && cached && Date.now() - cached.at < 60_000) return cached.list;
   const list: PublisherRef[] = [];
-  for (const sourceId of settings.trustedSources()) {
-    const onChain = await getSource(sourceId);
-    if (!onChain?.active) continue;
+  for (const t of trustList()) {
+    const onChain = await getSource(t.sourceId);
+    if (!onChain || !ownerMatches(t, onChain.owner)) continue;
+    if (!opts.forSettling && !onChain.active) continue;
     const base = resolveBase(onChain.uri);
-    const terms = await fetchJson<{ slug?: string; name?: string; note?: string; sourceId?: Hex }>(`${base}/terms`).catch(() => null);
-    if (!terms || terms.sourceId !== sourceId) continue; // agent unreachable or not the one registered
-    list.push({ sourceId, slug: terms.slug ?? sourceId.slice(0, 10), name: terms.name ?? sourceId.slice(0, 10), note: terms.note, base, onChain });
+    const terms = await fetchJson<{ slug?: string; name?: string; note?: string; sourceId?: Hex; kinds?: unknown }>(`${base}/terms`).catch(() => null);
+    const reachable = Boolean(terms && terms.sourceId?.toLowerCase() === t.sourceId.toLowerCase());
+    if (!reachable && !opts.forSettling) continue; // agent unreachable or not the one registered
+    const slug = String((reachable && terms!.slug) || t.slug || t.sourceId.slice(0, 10)).slice(0, 60);
+    const name = String((reachable && terms!.name) || slug).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 80);
+    list.push({ sourceId: t.sourceId.toLowerCase() as Hex, slug, name, note: reachable ? terms!.note?.slice(0, 200) : undefined, base, onChain, reachable, kinds: reachable && Array.isArray(terms!.kinds) ? terms!.kinds.filter((k): k is string => ["text", "code", "transcript", "data"].includes(k as string)) : [] });
   }
-  publisherCache = { at: Date.now(), list };
+  publisherCache.set(key, { at: Date.now(), list });
   return list;
 }
 
@@ -98,20 +117,35 @@ const heldKey = (sourceId: Hex, root: Hex, index: number) => `${sourceId}:${root
  * for and proves against the root on the ledger. The receipt is recorded whether or not the
  * publisher then delivers, because the signature has left this machine either way.
  */
-async function fetchPassages(question: string, p: PublisherRef): Promise<{ served: Served[]; access: AccessEntry[] }> {
+/** Highest price per passage read the agent accepts, and the most it spends on reading for one question (design 004, review change 5). */
+const maxReadPrice = () => BigInt(envInt("PAYER_MAX_READ_PRICE", 10_000, 0));
+const maxReadSpend = () => BigInt(envInt("PAYER_MAX_READ_SPEND", 50_000, 0));
+
+async function fetchPassages(question: string, p: PublisherRef, budget: { left: bigint }): Promise<{ served: Served[]; access: AccessEntry[] }> {
+  const readPrice = p.onChain.pricePerRead;
+  if (readPrice > maxReadPrice()) return { served: [], access: [] }; // reading this source costs more than the agent accepts
   const found = await fetchJson<SearchReply>(`${p.base}/search?k=6&q=${encodeURIComponent(question)}`);
   const root = p.onChain.contentRoot;
-  if (found.sourceId !== p.sourceId || found.contentRoot !== root || !Array.isArray(found.hits)) return { served: [], access: [] }; // not the registered content
+  if (found.sourceId?.toLowerCase() !== p.sourceId || found.contentRoot !== root || !Array.isArray(found.hits)) return { served: [], access: [] }; // not the registered content
   const inRange = (i: number) => Number.isInteger(i) && i >= 0 && i < p.onChain.passageCount;
-  const wanted = [...new Set([...found.hits.map((h) => h?.index), ...found.hits.flatMap((h) => (Array.isArray(h?.neighbors) ? h.neighbors : []))].filter(inRange))].slice(0, MAX_INDEXES_PER_PUBLISHER);
+  // a source that charges for reading is asked only for its search hits, not for the neighbours it suggests
+  const suggested = readPrice > 0n ? [] : found.hits.flatMap((h) => (Array.isArray(h?.neighbors) ? h.neighbors : []));
+  let wanted = [...new Set([...found.hits.map((h) => h?.index), ...suggested].filter(inRange))].slice(0, MAX_INDEXES_PER_PUBLISHER);
   const have = wanted.filter((i) => held.has(heldKey(p.sourceId, root, i))).map((i) => held.get(heldKey(p.sourceId, root, i))!);
-  const need = wanted.filter((i) => !held.has(heldKey(p.sourceId, root, i)));
+  let need = wanted.filter((i) => !held.has(heldKey(p.sourceId, root, i)));
+  if (readPrice > 0n) {
+    // what is left of this question's reading budget decides how many new passages may be signed for
+    const affordable = Number(budget.left / readPrice);
+    need = need.slice(0, Math.max(0, affordable));
+    budget.left -= BigInt(need.length) * readPrice;
+    wanted = wanted.filter((i) => held.has(heldKey(p.sourceId, root, i)) || need.includes(i));
+  }
   const served = have.map((h) => h.served);
   const access: AccessEntry[] = [...new Map(have.map((h) => [h.entry.digest, { ...h.entry, reused: true }])).values()];
   if (need.length === 0) return { served, access };
 
   const now = Math.floor(Date.now() / 1000);
-  const fields: ReceiptFields = { chainId: settings.chainId(), ledger: settings.ledger(), sourceId: p.sourceId, contentRoot: root, payer: payerAddress(), indexes: normalizeIndexes(need), issuedAt: now, nonce: newReceiptNonce() };
+  const fields: ReceiptFields = { chainId: settings.chainId(), ledger: settings.ledger(), sourceId: p.sourceId, contentRoot: root, payer: payerAddress(), indexes: normalizeIndexes(need), issuedAt: now, nonce: newReceiptNonce(), readPrice };
   const entry: AccessEntry = { slug: p.slug, publisher: p.name, sourceId: p.sourceId, contentRoot: root, chainId: fields.chainId, ledger: fields.ledger, indexes: fields.indexes, issuedAt: fields.issuedAt, digest: receiptDigest(fields), nonce: fields.nonce, status: "requested", verified: [] };
   access.push(entry);
   const signature = await signReceipt(account(), fields);
@@ -120,6 +154,9 @@ async function fetchPassages(question: string, p: PublisherRef): Promise<{ serve
     const fresh = keepVerified(reply.passages, fields.indexes, p.sourceId, root);
     entry.status = "served";
     entry.verified = fresh.map((x) => x.index);
+    // served means the publisher answered the receipt with its passages; a read fee is owed for what was signed for
+    // only what arrived intact is paid for; the publisher's check shows when that is less than it served (code review M3)
+    if (readPrice > 0n && fresh.length) queueRead({ sourceId: p.sourceId, receiptDigest: entry.digest, passages: fresh.length, readPrice, version: p.onChain.version, at: new Date().toISOString() });
     if (held.size > 5000) held.clear();
     for (const x of fresh) held.set(heldKey(p.sourceId, root, x.index), { served: x, entry });
     served.push(...fresh);
@@ -132,7 +169,8 @@ async function fetchPassages(question: string, p: PublisherRef): Promise<{ serve
 }
 
 async function gather(question: string, publishers: PublisherRef[]): Promise<{ candidates: Candidate[]; served: ServedText[]; access: AccessEntry[] }> {
-  const results = await Promise.all(publishers.map(async (p) => ({ p, ...(await fetchPassages(question, p).catch(() => ({ served: [] as Served[], access: [] as AccessEntry[] }))) })));
+  const budget = { left: maxReadSpend() };
+  const results = await Promise.all(publishers.map(async (p) => ({ p, ...(await fetchPassages(question, p, budget).catch(() => ({ served: [] as Served[], access: [] as AccessEntry[] }))) })));
   // rank with the payer's own scorer so publishers cannot inflate their relevance
   const pool = results.flatMap(({ p, served }) => served.map((x) => ({ p, x })));
   const { scores } = relevance(question, pool.map((r) => r.x.text));
@@ -152,9 +190,11 @@ async function gather(question: string, publishers: PublisherRef[]): Promise<{ c
     proof: x.proof,
     score,
     pricePerCitation: p.onChain.pricePerCitation,
+    kind: x.kind,
+    ...(x.loc ? { loc: x.loc } : {}),
   }));
   // everything that was received, not only what the model is shown: nothing of it may be published unpaid
-  const served = pool.map(({ p, x }) => ({ sourceId: p.sourceId, index: x.index, publisher: p.name, text: canonical(x.text) }));
+  const served = pool.map(({ p, x }) => ({ sourceId: p.sourceId, index: x.index, publisher: p.name, text: canonical(x.text), kind: x.kind }));
   return { candidates, served, access: results.flatMap((r) => r.access) };
 }
 
@@ -169,27 +209,30 @@ export async function ask(question: string, opts: { draft?: (candidates: Candida
   const roots = new Map(publishers.map((p) => [p.sourceId, p.onChain.contentRoot] as const));
   const checked = await checkCitations(draft, candidates, roots);
   // nothing is published that uses a publisher's text without paying for it
-  const kept = publishable(draft, checked, served);
+  const kept = publishable(draft, checked, served, q);
   const citations = kept.citations;
   const leftOut = kept.leftOut;
   const sentences = kept.sentences.length ? kept.sentences : [{ text: "등록된 출처로 근거를 확인할 수 있는 답을 쓰지 못했습니다.", cites: [] }];
-  // The ledger gives an answer id to whoever records under it first. If someone else already holds this id
-  // (it can be computed by anyone who sees the answer), the time is advanced until the id is free or ours.
-  let createdAt = new Date().toISOString();
-  let id = answerIdOf(q, sentences, createdAt);
-  for (let k = 0; k < 3; k++) {
-    const holder = await answerPayerOf(id).catch(() => undefined);
-    if (!holder || holder.toLowerCase() === payerAddress().toLowerCase()) break;
-    createdAt = new Date(Date.parse(createdAt) + 1).toISOString();
-    id = answerIdOf(q, sentences, createdAt);
-  }
+  // the payer is part of the id and signs it, so the answer cannot be pinned on anyone else (design 004, review change 1)
+  const payer = payerAddress();
+  const createdAt = new Date().toISOString();
+  const id = answerIdOf(q, sentences, createdAt, payer);
+  const signature = await signAnswerId(account(), id);
 
   const charges: SourceCharge[] = [];
+  const mode = recordMode();
   for (const [sourceId, cites] of billableBySource(citations)) {
     const pub = publishers.find((p) => p.sourceId === sourceId)!;
-    const charge: SourceCharge = { slug: pub.slug, publisher: pub.name, sourceId, indexes: cites.map((c) => c.index), count: cites.length, pricePerCitation: pub.onChain.pricePerCitation, amount: BigInt(cites.length) * pub.onChain.pricePerCitation };
+    const charge: SourceCharge = { slug: pub.slug, publisher: pub.name, sourceId, indexes: cites.map((c) => c.index), count: cites.length, pricePerCitation: pub.onChain.pricePerCitation, amount: BigInt(cites.length) * pub.onChain.pricePerCitation, mode };
     const byIndex = new Map(candidates.filter((c) => c.sourceId === sourceId).map((c) => [c.index, c]));
-    const args = cites.map((c) => ({ index: c.index, textHash: keccak256(stringToBytes(c.passage)), proof: byIndex.get(c.index)!.proof }));
+    const args = cites.map((c) => ({ index: c.index, textHash: passageHash(c.kind ?? "text", c.passage), proof: byIndex.get(c.index)!.proof }));
+    if (mode === "batch") {
+      // queued; written with the next batch for this source, always before a payment to it is prepared
+      queueCitations(args.map((a) => ({ answerId: id, sourceId, index: a.index, textHash: a.textHash, contentRoot: pub.onChain.contentRoot, proof: a.proof, price: pub.onChain.pricePerCitation, version: pub.onChain.version, at: createdAt })));
+      charge.queued = true;
+      charges.push(charge);
+      continue;
+    }
     try {
       charge.recordTx = await withLedgerLock(() => recordCitations(account(), id, sourceId, args, pub.onChain.pricePerCitation, pub.onChain.version));
     } catch (first) {
@@ -209,9 +252,59 @@ export async function ask(question: string, opts: { draft?: (candidates: Candida
     charges.push(charge);
   }
 
-  const record: AnswerRecord = { id, question: q, createdAt, mode: draft.mode, model: draft.model, note: draft.note, sentences, citations, leftOut: leftOut.length ? leftOut : undefined, charges, access, total: charges.filter((c) => c.recordTx).reduce((s, c) => s + c.amount, 0n), payer: payerAddress() };
+  // read fees owed for this question, from the receipts that were served for it (queued for the reads record)
+  const reads = access
+    .filter((e) => e.status === "served" && !e.reused)
+    .flatMap((e) => {
+      const pub = publishers.find((p) => p.sourceId === e.sourceId);
+      const price = pub?.onChain.pricePerRead ?? 0n;
+      const n = e.verified?.length ?? 0;
+      return pub && price > 0n && n > 0 ? [{ slug: pub.slug, publisher: pub.name, sourceId: pub.sourceId, passages: n, readPrice: price, amount: BigInt(n) * price, receipt: e.digest }] : [];
+    });
+
+  const counted = (c: SourceCharge) => Boolean(c.recordTx || c.queued);
+  const record: AnswerRecord = { id, question: q, createdAt, mode: draft.mode, model: draft.model, note: draft.note, sentences, citations, leftOut: leftOut.length ? leftOut : undefined, charges, access, total: charges.filter(counted).reduce((s, c) => s + c.amount, 0n) + reads.reduce((s, r) => s + r.amount, 0n), payer, signature, ...(reads.length ? { reads } : {}) };
   answers.update((s) => void s.list.unshift(record));
   return record;
+}
+
+/** Marks the charges a recorded batch covered (called when a batch is written). */
+export function markBatched(file: { sourceId: Hex; batchId?: number; tx?: Hex; root: Hex; entries: { answerId: Hex; index: number }[] }): void {
+  const ids = new Set(file.entries.map((e) => e.answerId.toLowerCase()));
+  answers.update((s) => {
+    for (const a of s.list) {
+      if (!ids.has(a.id.toLowerCase())) continue;
+      for (const c of a.charges) if (c.queued && c.sourceId.toLowerCase() === file.sourceId.toLowerCase()) Object.assign(c, { queued: false, batch: { id: file.batchId ?? -1, tx: file.tx!, root: file.root }, recordTx: file.tx });
+    }
+  });
+}
+
+/** Marks queued charges whose content was replaced before the batch was written (code review M5). */
+export function markStale(entries: { answerId: Hex; sourceId: Hex; index: number }[]): void {
+  if (!entries.length) return;
+  answers.update((s) => {
+    for (const a of s.list)
+      for (const c of a.charges)
+        if (c.queued && entries.some((e) => e.answerId.toLowerCase() === a.id.toLowerCase() && e.sourceId.toLowerCase() === c.sourceId.toLowerCase() && c.indexes.includes(e.index))) Object.assign(c, { queued: false, error: "the publisher replaced its content before the batch was written; these citations were not recorded" });
+  });
+}
+
+/** Adds a charge recorded by accepting a publisher's claim to the answer it is about. */
+export function markClaimed(answerId: Hex, charge: SourceCharge): void {
+  answers.update((s) => {
+    const a = s.list.find((x) => x.id.toLowerCase() === answerId.toLowerCase());
+    if (!a) return;
+    a.charges.push(charge);
+    a.total += charge.amount;
+  });
+}
+
+/** Whether this agent already recorded (or queued) a passage of a source for an answer, by any path. */
+export function recordedFor(answerId: Hex, sourceId: Hex, index: number): "each" | "batch" | "queued" | "claim" | undefined {
+  const a = getAnswer(answerId);
+  const c = a?.charges.find((x) => x.sourceId.toLowerCase() === sourceId.toLowerCase() && x.indexes.includes(index) && (x.recordTx || x.queued));
+  if (!c) return undefined;
+  return c.queued ? "queued" : c.claimId !== undefined ? "claim" : c.batch ? "batch" : "each";
 }
 
 export interface LedgerRow {
@@ -222,7 +315,7 @@ export interface LedgerRow {
 
 export async function ledgerRows(): Promise<LedgerRow[]> {
   const rows: LedgerRow[] = [];
-  for (const publisher of await discoverPublishers()) {
+  for (const publisher of await discoverPublishers(false, { forSettling: true })) {
     const tab = await tabOf(payerAddress(), publisher.sourceId);
     rows.push({ publisher, tab, outstanding: tab.due - tab.reported });
   }
@@ -230,18 +323,18 @@ export async function ledgerRows(): Promise<LedgerRow[]> {
 }
 
 /** Asks each cited publisher to audit a published answer against its own content. */
-export async function auditAnswer(id: string) {
+export async function auditAnswer(id: string, opts: { claim?: boolean } = {}) {
   const a = getAnswer(id);
   if (!a) throw new Error("no such answer");
   const out = [];
   for (const p of await discoverPublishers()) {
     const recorded = a.charges.filter((c) => c.sourceId === p.sourceId && c.recordTx).flatMap((c) => c.indexes);
-    // the publisher gets the answer as published; it recomputes the answer id and reads what was recorded from the ledger
-    // (answers recorded before the id had one written form are audited the old way, with the list this agent kept)
+    // the publisher gets the answer as published, with the payer's signature over its id, and the batches that recorded it;
+    // it recomputes the id, checks the signature and reads what was recorded from the ledger
     const sentences = a.sentences.map((s) => ({ text: s.text, cites: s.cites }));
-    const hashOf = new Map(a.citations.filter((c) => c.sourceId === p.sourceId).map((c) => [c.index, keccak256(stringToBytes(c.passage))] as const));
-    const body = answerIdOf(a.question, sentences, a.createdAt) === a.id ? { answer: { question: a.question, sentences, createdAt: a.createdAt } } : { answerText: sentences.map((x) => x.text).join(" "), recorded: recorded.map((index) => ({ index, textHash: hashOf.get(index) })), payer: a.payer };
-    const r = await fetchJson<{ ok: boolean; basis?: string; answerId?: Hex; payer?: Hex | null; reproduced: number[]; unrecorded: { index: number; preview: string }[]; passages: { index: number; recorded: boolean; issuedAt: number | null; receiptDigest: string | null }[]; signedFor?: number }>(`${p.base}/audit`, { method: "POST", body: JSON.stringify(body) }).catch((e) => ({ ok: false, reproduced: [], unrecorded: [], passages: [], error: (e as Error).message }));
+    const batches = [...new Set(a.charges.filter((c) => c.sourceId === p.sourceId && c.batch && c.batch.id >= 0).map((c) => c.batch!.id))];
+    const body = { answer: { question: a.question, sentences, createdAt: a.createdAt, payer: a.payer, signature: a.signature }, batches, ...(opts.claim ? { claim: true } : {}) };
+    const r = await fetchJson<{ ok: boolean; basis?: string; answerId?: Hex; payer?: Hex | null; reproduced: number[]; unrecorded: { index: number; preview: string }[]; passages: { index: number; recorded: boolean; issuedAt: number | null; receiptDigest: string | null }[]; signedFor?: number; paraphrased?: unknown; claim?: unknown }>(`${p.base}/audit`, { method: "POST", body: JSON.stringify(body), ...(opts.claim && settings.operatorToken() ? { headers: { "x-operator-token": settings.operatorToken()! } } : {}) }).catch((e) => ({ ok: false, reproduced: [], unrecorded: [], passages: [], error: (e as Error).message }));
     const onLedger = (r as { basis?: string }).basis === "ledger";
     const rr = r as { recorded?: number; answerId?: Hex; payer?: Hex | null };
     out.push({

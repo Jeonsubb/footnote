@@ -1,0 +1,2 @@
+{ "name": "유클리드 반복 횟수 표", "site": "https://example.org/euclid-steps", "note": "Sample publisher. The table is computed by scripts/gen-euclid-steps.ts for this demo.",
+  "docs": { "fibonacci-steps": { "title": "연속한 피보나치 수의 유클리드 반복 횟수", "url": "https://example.org/euclid-steps/fibonacci-steps.csv" } } }

@@ -1,0 +1,2 @@
+{ "name": "알고리즘 강의", "site": "https://example.org/algo-lecture", "note": "Sample publisher. The lecture transcript was written for this demo and is not a real video.",
+  "docs": { "euclid-lecture": { "title": "유클리드 호제법과 최소공배수 (강의 자막)", "url": "https://example.org/algo-lecture/euclid" } } }

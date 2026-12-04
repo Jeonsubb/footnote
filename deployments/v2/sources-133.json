@@ -1,0 +1,42 @@
+{
+  "chainId": 133,
+  "ledger": "0x59f36287ae760946a787c6a5d3c2d1e270ee58ba",
+  "sources": [
+    {
+      "slug": "jeonsubb-blog",
+      "sourceId": "0x3be9ff6dc07948475d54b04a7bb86d635f35d5e1e5c484293aa80d2d51514f5f",
+      "owner": "0xf5e168ba723E269dd7D3Ed33579Ef100f7b48F03",
+      "payTo": "0xf5e168ba723E269dd7D3Ed33579Ef100f7b48F03"
+    },
+    {
+      "slug": "algo-notes",
+      "sourceId": "0xe5702b7c0ecec14a60ebccec5c3e2a0877c4a098eb62769cdcc2eb268e06beba",
+      "owner": "0xE6F66e7dF66e37A0a42428b58408695a51DFFD1E",
+      "payTo": "0xE6F66e7dF66e37A0a42428b58408695a51DFFD1E"
+    },
+    {
+      "slug": "cpp-pitfalls",
+      "sourceId": "0x2c55658dd0621c8caf4ca837889155702ad0a1ec77356b1707264c04f5b21886",
+      "owner": "0x15544B9B7Ea53756413619E225aa93fe03E0154F",
+      "payTo": "0x15544B9B7Ea53756413619E225aa93fe03E0154F"
+    },
+    {
+      "slug": "algo-lecture",
+      "sourceId": "0x2b8a068d64e89a6c7b21b9e0d8d909c43cfcd84794e1e100d403f85ac4bb16d8",
+      "owner": "0x9059DEc7789C916e97d5b63D834704ff20D7eBd8",
+      "payTo": "0x9059DEc7789C916e97d5b63D834704ff20D7eBd8"
+    },
+    {
+      "slug": "cpp-snippets",
+      "sourceId": "0x34e5f8f5a051d1eb733aee212c69892ad1e0c66d6ae102677348eaf4ce111b62",
+      "owner": "0xd0A6dBE96bC4D237F75EE5a38E178D7190973F71",
+      "payTo": "0xd0A6dBE96bC4D237F75EE5a38E178D7190973F71"
+    },
+    {
+      "slug": "euclid-steps",
+      "sourceId": "0x1e5575343cd1771e415f73939e2eacd20e4f04291efb49ac3200e71951d41b15",
+      "owner": "0x6576A8dC265145bBCE2fb81a0450D7B783bda2e4",
+      "payTo": "0x6576A8dC265145bBCE2fb81a0450D7B783bda2e4"
+    }
+  ]
+}

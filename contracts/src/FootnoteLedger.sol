@@ -1,30 +1,39 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-/// @title FootnoteLedger
-/// @notice Publishers register a content root and a price per citation.
-///         A paying agent records the passages its answer actually cited, each with a
-///         Merkle proof against the registered root. The contract counts only proven
-///         citations and keeps a running tab per (payer, source). The tab is settled
-///         off-contract through HSP; the payer reports the HSP payment and the
-///         publisher confirms it after checking the gateway.
+/// @title FootnoteLedger (v2)
+/// @notice Publishers register a content root, a price per citation and a price per read, with a bond.
+///         A paying agent records what its answers cited, either one answer at a time with a Merkle
+///         proof per passage, or many citations at once as a batch whose contents it publishes. It may
+///         also record the passages it was served (reads). The contract keeps a running tab per
+///         (payer, source). The tab is settled off-contract through HSP; the payer reports the HSP
+///         payment and the publisher confirms it after checking the transfer. A publisher can file a
+///         public claim, backed by the payer's own signature over the answer id, that the answer used
+///         passages without recording them; the payer accepts (the citations are recorded at the price
+///         of the day the claim was filed) or refutes it.
 contract FootnoteLedger {
     struct Source {
-        address owner; // who may change terms and confirm payments
+        address owner; // who may change terms, confirm payments, file claims, retire and withdraw the bond
         address payTo; // where HSP payments must go
         uint64 pricePerCitation; // token base units (6 decimals for USDC)
+        uint64 pricePerRead; // token base units per passage served; 0 means reads are free
         uint32 passageCount;
         uint32 version; // bumped whenever the content root changes
         bool active;
+        bool retired; // retired for good: cannot be reactivated, bond can be withdrawn after the delay
+        uint64 bondUnlockAt; // set when retired
+        uint128 bond; // native currency held for this source
         bytes32 contentRoot;
         string uri;
     }
 
     struct Tab {
-        uint128 due; // recorded but not yet confirmed as paid
+        uint128 due; // recorded but not yet confirmed as paid (citations and reads)
         uint128 reported; // part of `due` with a payment report awaiting confirmation
         uint128 paid; // confirmed by the publisher
-        uint64 citations; // lifetime proven citations
+        uint64 citations; // lifetime citations: proven per answer, batched, and accepted claims
+        uint64 batched; // part of `citations` recorded through batches (without on-chain proofs)
+        uint64 reads; // lifetime passages paid for as reads (not part of `citations`)
     }
 
     enum Status {
@@ -46,27 +55,105 @@ contract FootnoteLedger {
         Status status;
     }
 
+    /// A batch of citations recorded without on-chain proofs. The payer publishes the list at `uri`:
+    /// every (answerId, index, textHash) with its content proof; the leaves give `root` (see batchLeafOf).
+    struct Batch {
+        address payer;
+        bytes32 sourceId;
+        bytes32 root;
+        bytes32 contentRoot; // the source's content root when the batch was recorded
+        uint32 count;
+        uint64 price;
+        uint32 version;
+        uint64 at;
+        string uri;
+    }
+
+    enum ClaimStatus {
+        None,
+        Open,
+        Accepted,
+        Refuted,
+        Withdrawn
+    }
+
+    struct Claim {
+        bytes32 sourceId;
+        address payer; // whose answer the claim is about
+        address claimant; // the source owner or payTo that filed it
+        bytes32 answerId;
+        uint64 price; // price per citation when the claim was filed; acceptance charges this
+        uint32 version; // content version the indexes refer to
+        uint64 filedAt;
+        uint64 decidedAt;
+        ClaimStatus status;
+        uint32[] indexes; // no duplicates
+        string evidenceUri;
+    }
+
+    uint256 public constant BOND_DELAY = 7 days;
+    uint256 public constant MAX_CLAIM_INDEXES = 16;
+    /// secp256k1 n / 2: a signature with a larger s is the malleable twin of another one
+    uint256 private constant HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
+    /// Smallest bond, in native currency (wei), a source must deposit to register.
+    uint256 public immutable minBond;
+
     mapping(bytes32 => Source) private _sources;
     bytes32[] public sourceIds;
 
     mapping(address => mapping(bytes32 => Tab)) private _tabs;
-    /// answerId => sourceId => passage index => already counted
-    mapping(bytes32 => mapping(bytes32 => mapping(uint32 => bool))) public cited;
-    mapping(bytes32 => address) public answerPayer;
+    /// payer => answerId => sourceId => passage index => already counted. Keyed by payer, so a record
+    /// under an answer id only ever concerns the recorder's own tab.
+    mapping(address => mapping(bytes32 => mapping(bytes32 => mapping(uint32 => bool)))) private _cited;
 
     Settlement[] private _settlements;
     /// paymentKey(payer, sourceId, hspPaymentId) => already reported. Scoped to the payer and the
     /// source, so nobody else can use up a payment id by reporting it first.
     mapping(bytes32 => bool) public hspPaymentUsed;
 
+    Batch[] private _batches;
+    /// recordKey(payer, sourceId, batchRoot) => recorded; a retried transaction cannot charge twice.
+    mapping(bytes32 => bool) public batchRootUsed;
+    /// recordKey(payer, sourceId, receiptsRoot) => recorded.
+    mapping(bytes32 => bool) public readsRootUsed;
+
+    Claim[] private _claims;
+    /// keccak256(payer, answerId, sourceId) => claimId + 1 of the open claim, 0 when none is open.
+    mapping(bytes32 => uint256) private _openClaim;
+
     event SourceRegistered(
-        bytes32 indexed sourceId, address indexed owner, address payTo, uint64 pricePerCitation, bytes32 contentRoot, uint32 passageCount, string uri
+        bytes32 indexed sourceId,
+        address indexed owner,
+        address payTo,
+        uint64 pricePerCitation,
+        uint64 pricePerRead,
+        bytes32 contentRoot,
+        uint32 passageCount,
+        uint128 bond,
+        string uri
     );
     event SourceUpdated(
-        bytes32 indexed sourceId, address payTo, uint64 pricePerCitation, bytes32 contentRoot, uint32 passageCount, uint32 version, bool active, string uri
+        bytes32 indexed sourceId,
+        address payTo,
+        uint64 pricePerCitation,
+        uint64 pricePerRead,
+        bytes32 contentRoot,
+        uint32 passageCount,
+        uint32 version,
+        bool active,
+        string uri
     );
+    event SourceRetired(bytes32 indexed sourceId, uint64 bondUnlockAt);
+    event BondWithdrawn(bytes32 indexed sourceId, address indexed to, uint128 amount);
     event CitationsRecorded(
         bytes32 indexed answerId, address indexed payer, bytes32 indexed sourceId, uint32 version, uint32 count, uint128 amount, uint32[] indexes
+    );
+    event CitationBatchRecorded(
+        uint256 indexed batchId, address indexed payer, bytes32 indexed sourceId, bytes32 root, uint32 count, uint128 amount, uint32 version, string uri
+    );
+    /// `uri` is where the payer publishes the receipt digests (and passages per receipt) this record covers.
+    event ReadsRecorded(
+        address indexed payer, bytes32 indexed sourceId, bytes32 receiptsRoot, uint32 passages, uint64 price, uint128 amount, uint32 version, string uri
     );
     event PaymentReported(
         uint256 indexed settlementId, address indexed payer, bytes32 indexed sourceId, uint128 amount, bytes32 hspPaymentId, bytes32 settleTx, uint64 settleChainId
@@ -74,6 +161,20 @@ contract FootnoteLedger {
     event PaymentConfirmed(uint256 indexed settlementId, address indexed confirmedBy);
     event PaymentRejected(uint256 indexed settlementId, address indexed rejectedBy, string reason);
     event PaymentReinstated(uint256 indexed settlementId, address indexed reinstatedBy);
+    event ClaimFiled(
+        uint256 indexed claimId,
+        bytes32 indexed sourceId,
+        address indexed payer,
+        bytes32 answerId,
+        address claimant,
+        uint64 price,
+        uint32 version,
+        uint32[] indexes,
+        string evidenceUri
+    );
+    event ClaimAccepted(uint256 indexed claimId, bytes32 indexed sourceId, address indexed payer, bytes32 answerId, uint32 count, uint128 amount);
+    event ClaimRefuted(uint256 indexed claimId, bytes32 indexed sourceId, address indexed payer, string reason);
+    event ClaimWithdrawn(uint256 indexed claimId, bytes32 indexed sourceId, address indexed by);
 
     error SourceExists();
     error UnknownSource();
@@ -82,59 +183,121 @@ contract FootnoteLedger {
     error BadInput();
     error BadProof(uint32 index);
     error AlreadyCited(uint32 index);
-    error NotAnswerPayer();
     error ExceedsDue();
     error PaymentIdUsed();
     error BadStatus();
     error TermsChanged();
+    error BondTooSmall();
+    error Retired();
+    error NotRetired();
+    error BondLocked();
+    error NoBond();
+    error BondTransferFailed();
+    error AlreadyRecorded();
+    error ReadsFree();
+    error NotClaimPayer();
+    error NotClaimant();
+    error UnknownClaim();
+    error UnknownBatch();
+    error BadSignature();
+    error ClaimOpen(uint256 claimId);
+
+    constructor(uint256 minBond_) {
+        minBond = minBond_;
+    }
 
     // ---------------------------------------------------------------- sources
 
+    /// @notice Registers a source. The bond (msg.value, at least `minBond`) is held until the source is
+    ///         retired and BOND_DELAY has passed.
     function registerSource(
         bytes32 sourceId,
         address payTo,
         uint64 pricePerCitation,
+        uint64 pricePerRead,
         bytes32 contentRoot,
         uint32 passageCount,
         string calldata uri
-    ) external {
+    ) external payable {
         if (_sources[sourceId].owner != address(0)) revert SourceExists();
         if (payTo == address(0) || contentRoot == bytes32(0) || passageCount == 0) revert BadInput();
-        _sources[sourceId] = Source({
-            owner: msg.sender,
-            payTo: payTo,
-            pricePerCitation: pricePerCitation,
-            passageCount: passageCount,
-            version: 1,
-            active: true,
-            contentRoot: contentRoot,
-            uri: uri
-        });
+        if (msg.value < minBond || msg.value > type(uint128).max) revert BondTooSmall();
+        Source storage s = _sources[sourceId];
+        s.owner = msg.sender;
+        s.payTo = payTo;
+        s.pricePerCitation = pricePerCitation;
+        s.pricePerRead = pricePerRead;
+        s.passageCount = passageCount;
+        s.version = 1;
+        s.active = true;
+        s.bond = uint128(msg.value);
+        s.contentRoot = contentRoot;
+        s.uri = uri;
         sourceIds.push(sourceId);
-        emit SourceRegistered(sourceId, msg.sender, payTo, pricePerCitation, contentRoot, passageCount, uri);
+        emit SourceRegistered(sourceId, msg.sender, payTo, pricePerCitation, pricePerRead, contentRoot, passageCount, uint128(msg.value), uri);
     }
 
     function updateSource(
         bytes32 sourceId,
         address payTo,
         uint64 pricePerCitation,
+        uint64 pricePerRead,
         bytes32 contentRoot,
         uint32 passageCount,
         bool active,
         string calldata uri
     ) external {
-        Source storage s = _sources[sourceId];
-        if (s.owner == address(0)) revert UnknownSource();
-        if (s.owner != msg.sender) revert NotSourceOwner();
+        Source storage s = _ownedSource(sourceId);
+        if (s.retired) revert Retired();
         if (payTo == address(0) || contentRoot == bytes32(0) || passageCount == 0) revert BadInput();
         if (contentRoot != s.contentRoot) s.version += 1;
         s.payTo = payTo;
         s.pricePerCitation = pricePerCitation;
+        s.pricePerRead = pricePerRead;
         s.contentRoot = contentRoot;
         s.passageCount = passageCount;
         s.active = active;
         s.uri = uri;
-        emit SourceUpdated(sourceId, payTo, pricePerCitation, contentRoot, passageCount, s.version, active, uri);
+        emit SourceUpdated(sourceId, payTo, pricePerCitation, pricePerRead, contentRoot, passageCount, s.version, active, uri);
+    }
+
+    /// @notice Takes a source out for good. Nothing new can be recorded against it; tabs already owed can
+    ///         still be reported, confirmed and claimed. The bond unlocks after BOND_DELAY.
+    function retireSource(bytes32 sourceId) external {
+        Source storage s = _ownedSource(sourceId);
+        if (s.retired) revert Retired();
+        s.retired = true;
+        s.active = false;
+        s.bondUnlockAt = uint64(block.timestamp + BOND_DELAY);
+        emit SourceRetired(sourceId, s.bondUnlockAt);
+    }
+
+    /// @notice Pays the bond back to the owner, once, after the source was retired and the delay passed.
+    function withdrawBond(bytes32 sourceId) external {
+        Source storage s = _ownedSource(sourceId);
+        if (!s.retired) revert NotRetired();
+        if (block.timestamp < s.bondUnlockAt) revert BondLocked();
+        uint128 amount = s.bond;
+        if (amount == 0) revert NoBond();
+        s.bond = 0;
+        (bool ok,) = payable(msg.sender).call{value: amount}("");
+        if (!ok) revert BondTransferFailed();
+        emit BondWithdrawn(sourceId, msg.sender, amount);
+    }
+
+    function _ownedSource(bytes32 sourceId) private view returns (Source storage s) {
+        s = _sources[sourceId];
+        if (s.owner == address(0)) revert UnknownSource();
+        if (s.owner != msg.sender) revert NotSourceOwner();
+    }
+
+    /// Source that exists, is active, and still has the price and version the payer saw.
+    function _activeAt(bytes32 sourceId, uint64 expectedPrice, uint32 expectedVersion) private view returns (Source storage s) {
+        s = _sources[sourceId];
+        if (s.owner == address(0)) revert UnknownSource();
+        if (!s.active) revert Inactive();
+        // the publisher cannot raise the price between the payer reading it and this transaction
+        if (s.pricePerCitation != expectedPrice || s.version != expectedVersion) revert TermsChanged();
     }
 
     // -------------------------------------------------------------- citations
@@ -153,20 +316,8 @@ contract FootnoteLedger {
         external
         returns (uint128 amount)
     {
-        Source storage s = _sources[sourceId];
-        if (s.owner == address(0)) revert UnknownSource();
-        if (!s.active) revert Inactive();
+        Source storage s = _activeAt(sourceId, expectedPrice, expectedVersion);
         if (cites.length == 0) revert BadInput();
-        // the publisher cannot raise the price between the payer reading it and this transaction
-        if (s.pricePerCitation != expectedPrice || s.version != expectedVersion) revert TermsChanged();
-
-        address payer = answerPayer[answerId];
-        if (payer == address(0)) {
-            answerPayer[answerId] = msg.sender;
-        } else if (payer != msg.sender) {
-            revert NotAnswerPayer();
-        }
-
         uint32[] memory indexes = _proveAndMark(answerId, sourceId, s.contentRoot, s.passageCount, cites);
         amount = uint128(indexes.length) * uint128(s.pricePerCitation);
         Tab storage t = _tabs[msg.sender][sourceId];
@@ -179,7 +330,7 @@ contract FootnoteLedger {
         private
         returns (uint32[] memory indexes)
     {
-        mapping(uint32 => bool) storage seen = cited[answerId][sourceId];
+        mapping(uint32 => bool) storage seen = _cited[msg.sender][answerId][sourceId];
         indexes = new uint32[](cites.length);
         for (uint256 i = 0; i < cites.length; i++) {
             uint32 idx = cites[i].index;
@@ -189,6 +340,63 @@ contract FootnoteLedger {
             seen[idx] = true;
             indexes[i] = idx;
         }
+    }
+
+    /// @notice Record `count` citations at once without on-chain proofs. The payer publishes the batch
+    ///         at `uri`; each leaf is batchLeafOf(payer, answerId, sourceId, index, textHash) and the
+    ///         sorted-pair Merkle root of the leaves is `batchRoot`. A record only adds to the caller's
+    ///         own tab. The same root cannot be recorded twice by the same payer for the same source.
+    function recordCitationBatch(bytes32 sourceId, bytes32 batchRoot, uint32 count, uint64 expectedPrice, uint32 expectedVersion, string calldata uri)
+        external
+        returns (uint256 batchId)
+    {
+        Source storage s = _activeAt(sourceId, expectedPrice, expectedVersion);
+        if (count == 0 || batchRoot == bytes32(0)) revert BadInput();
+        bytes32 key = recordKey(msg.sender, sourceId, batchRoot);
+        if (batchRootUsed[key]) revert AlreadyRecorded();
+        batchRootUsed[key] = true;
+        uint128 amount = uint128(count) * uint128(s.pricePerCitation);
+        Tab storage t = _tabs[msg.sender][sourceId];
+        t.due += amount;
+        t.citations += count;
+        t.batched += count;
+        batchId = _batches.length;
+        Batch storage b = _batches.push();
+        b.payer = msg.sender;
+        b.sourceId = sourceId;
+        b.root = batchRoot;
+        b.contentRoot = s.contentRoot;
+        b.count = count;
+        b.price = s.pricePerCitation;
+        b.version = s.version;
+        b.at = uint64(block.timestamp);
+        b.uri = uri;
+        emit CitationBatchRecorded(batchId, msg.sender, sourceId, batchRoot, count, amount, s.version, uri);
+    }
+
+    // ------------------------------------------------------------------ reads
+
+    /// @notice Pay for `passages` passages served under the receipts listed at `uri`. Each listed receipt
+    ///         gives a leaf readLeafOf(digest, passages served under it); `receiptsRoot` is their sorted-pair
+    ///         Merkle root. The publisher, which keeps every receipt, recomputes the root.
+    function recordReads(bytes32 sourceId, bytes32 receiptsRoot, uint32 passages, uint64 expectedReadPrice, uint32 expectedVersion, string calldata uri)
+        external
+        returns (uint128 amount)
+    {
+        Source storage s = _sources[sourceId];
+        if (s.owner == address(0)) revert UnknownSource();
+        if (!s.active) revert Inactive();
+        if (s.pricePerRead != expectedReadPrice || s.version != expectedVersion) revert TermsChanged();
+        if (s.pricePerRead == 0) revert ReadsFree();
+        if (passages == 0 || receiptsRoot == bytes32(0)) revert BadInput();
+        bytes32 key = recordKey(msg.sender, sourceId, receiptsRoot);
+        if (readsRootUsed[key]) revert AlreadyRecorded();
+        readsRootUsed[key] = true;
+        amount = uint128(passages) * uint128(s.pricePerRead);
+        Tab storage t = _tabs[msg.sender][sourceId];
+        t.due += amount;
+        t.reads += passages;
+        emit ReadsRecorded(msg.sender, sourceId, receiptsRoot, passages, s.pricePerRead, amount, s.version, uri);
     }
 
     // ------------------------------------------------------------- settlement
@@ -266,11 +474,157 @@ contract FootnoteLedger {
         emit PaymentReinstated(settlementId, msg.sender);
     }
 
+    // ----------------------------------------------------------------- claims
+
+    /// @notice The source owner or payTo states publicly that `payer`'s answer `answerId` used these
+    ///         passages (at most 16, no duplicates, current content version) without recording them.
+    ///         `payerSig` is the payer's EIP-191 personal_sign over the 32-byte answer id, which the
+    ///         payer publishes with every answer: a claim can only name an answer the payer really gave.
+    ///         One open claim per (payer, answer, source). There is no arbiter: the payer accepts (the
+    ///         citations are recorded at the price stored here) or refutes it.
+    function fileClaim(bytes32 sourceId, address payer, bytes32 answerId, uint32[] calldata indexes, string calldata evidenceUri, bytes calldata payerSig)
+        external
+        returns (uint256 claimId)
+    {
+        _checkFiling(sourceId, payer, answerId, indexes, payerSig);
+        claimId = _storeClaim(sourceId, payer, answerId, indexes, evidenceUri);
+        _emitFiled(claimId);
+    }
+
+    function _checkFiling(bytes32 sourceId, address payer, bytes32 answerId, uint32[] calldata indexes, bytes calldata payerSig) private view {
+        Source storage s = _sources[sourceId];
+        if (s.owner == address(0)) revert UnknownSource();
+        if (!s.active) revert Inactive();
+        if (msg.sender != s.owner && msg.sender != s.payTo) revert NotSourceOwner();
+        if (payer == address(0)) revert BadInput();
+        if (answerSigner(answerId, payerSig) != payer) revert BadSignature();
+        uint256 open = _openClaim[claimKey(payer, answerId, sourceId)];
+        if (open != 0) revert ClaimOpen(open - 1);
+        _checkClaimIndexes(_cited[payer][answerId][sourceId], indexes, s.passageCount);
+    }
+
+    function _storeClaim(bytes32 sourceId, address payer, bytes32 answerId, uint32[] calldata indexes, string calldata evidenceUri)
+        private
+        returns (uint256 claimId)
+    {
+        Source storage s = _sources[sourceId];
+        claimId = _claims.length;
+        _openClaim[claimKey(payer, answerId, sourceId)] = claimId + 1;
+        Claim storage c = _claims.push();
+        c.sourceId = sourceId;
+        c.payer = payer;
+        c.claimant = msg.sender;
+        c.answerId = answerId;
+        c.price = s.pricePerCitation;
+        c.version = s.version;
+        c.filedAt = uint64(block.timestamp);
+        c.status = ClaimStatus.Open;
+        c.indexes = indexes;
+        c.evidenceUri = evidenceUri;
+    }
+
+    function _emitFiled(uint256 claimId) private {
+        Claim storage c = _claims[claimId];
+        emit ClaimFiled(claimId, c.sourceId, c.payer, c.answerId, c.claimant, c.price, c.version, c.indexes, c.evidenceUri);
+    }
+
+    function _checkClaimIndexes(mapping(uint32 => bool) storage seen, uint32[] calldata indexes, uint32 passageCount) private view {
+        if (indexes.length == 0 || indexes.length > MAX_CLAIM_INDEXES) revert BadInput();
+        for (uint256 i = 0; i < indexes.length; i++) {
+            uint32 idx = indexes[i];
+            if (idx >= passageCount) revert BadInput();
+            for (uint256 j = 0; j < i; j++) if (indexes[j] == idx) revert BadInput();
+            if (seen[idx]) revert AlreadyCited(idx);
+        }
+    }
+
+    /// @notice The named payer accepts: the claimed passages are recorded as citations of that answer at
+    ///         the price stored when the claim was filed. Works even if the source was retired or its
+    ///         terms changed since. Reverts if any passage was recorded for that answer in the meantime.
+    function acceptClaim(uint256 claimId) external returns (uint128 amount) {
+        Claim storage c = _claim(claimId);
+        if (msg.sender != c.payer) revert NotClaimPayer();
+        if (c.status != ClaimStatus.Open) revert BadStatus();
+        mapping(uint32 => bool) storage seen = _cited[c.payer][c.answerId][c.sourceId];
+        uint32[] memory indexes = c.indexes;
+        for (uint256 i = 0; i < indexes.length; i++) {
+            if (seen[indexes[i]]) revert AlreadyCited(indexes[i]);
+            seen[indexes[i]] = true;
+        }
+        amount = uint128(indexes.length) * uint128(c.price);
+        Tab storage t = _tabs[c.payer][c.sourceId];
+        t.due += amount;
+        t.citations += uint64(indexes.length);
+        _closeClaim(c, ClaimStatus.Accepted);
+        emit CitationsRecorded(c.answerId, c.payer, c.sourceId, c.version, uint32(indexes.length), amount, indexes);
+        emit ClaimAccepted(claimId, c.sourceId, c.payer, c.answerId, uint32(indexes.length), amount);
+    }
+
+    function refuteClaim(uint256 claimId, string calldata reason) external {
+        Claim storage c = _claim(claimId);
+        if (msg.sender != c.payer) revert NotClaimPayer();
+        if (c.status != ClaimStatus.Open) revert BadStatus();
+        _closeClaim(c, ClaimStatus.Refuted);
+        emit ClaimRefuted(claimId, c.sourceId, c.payer, reason);
+    }
+
+    /// @notice The claimant, or the source's current owner or payTo, takes a claim back.
+    function withdrawClaim(uint256 claimId) external {
+        Claim storage c = _claim(claimId);
+        Source storage s = _sources[c.sourceId];
+        if (msg.sender != c.claimant && msg.sender != s.owner && msg.sender != s.payTo) revert NotClaimant();
+        if (c.status != ClaimStatus.Open) revert BadStatus();
+        _closeClaim(c, ClaimStatus.Withdrawn);
+        emit ClaimWithdrawn(claimId, c.sourceId, msg.sender);
+    }
+
+    function _closeClaim(Claim storage c, ClaimStatus status) private {
+        c.status = status;
+        c.decidedAt = uint64(block.timestamp);
+        delete _openClaim[claimKey(c.payer, c.answerId, c.sourceId)];
+    }
+
+    function _claim(uint256 claimId) private view returns (Claim storage) {
+        if (claimId >= _claims.length) revert UnknownClaim();
+        return _claims[claimId];
+    }
+
+    /// @notice Who signed `answerId` with EIP-191 personal_sign (65-byte r,s,v). address(0) for a
+    ///         malformed signature, a high s (the malleable twin) or a v other than 27 or 28.
+    function answerSigner(bytes32 answerId, bytes calldata sig) public pure returns (address) {
+        if (sig.length != 65) return address(0);
+        bytes32 r = bytes32(sig[0:32]);
+        bytes32 sv = bytes32(sig[32:64]);
+        uint8 v = uint8(sig[64]);
+        if (uint256(sv) > HALF_N || (v != 27 && v != 28)) return address(0);
+        return ecrecover(keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", answerId)), v, r, sv);
+    }
+
+    /// @notice Key of the at-most-one open claim per (payer, answer, source).
+    function claimKey(address payer, bytes32 answerId, bytes32 sourceId) public pure returns (bytes32) {
+        return keccak256(abi.encode(payer, answerId, sourceId));
+    }
+
+    /// @notice The open claim for (payer, answer, source), if any.
+    function openClaimOf(address payer, bytes32 answerId, bytes32 sourceId) external view returns (bool open, uint256 claimId) {
+        uint256 v = _openClaim[claimKey(payer, answerId, sourceId)];
+        return (v != 0, v == 0 ? 0 : v - 1);
+    }
+
     // ------------------------------------------------------------------ views
 
     /// @notice Key under which a reported HSP payment id is remembered.
     function paymentKey(address payer, bytes32 sourceId, bytes32 hspPaymentId) public pure returns (bytes32) {
         return keccak256(abi.encode(payer, sourceId, hspPaymentId));
+    }
+
+    /// @notice Key under which a recorded batch root or receipts root is remembered.
+    function recordKey(address payer, bytes32 sourceId, bytes32 root) public pure returns (bytes32) {
+        return keccak256(abi.encode(payer, sourceId, root));
+    }
+
+    function isCited(address payer, bytes32 answerId, bytes32 sourceId, uint32 index) external view returns (bool) {
+        return _cited[payer][answerId][sourceId][index];
     }
 
     function getSource(bytes32 sourceId) external view returns (Source memory) {
@@ -293,15 +647,50 @@ contract FootnoteLedger {
         return _settlements.length;
     }
 
+    function getBatch(uint256 batchId) external view returns (Batch memory) {
+        if (batchId >= _batches.length) revert UnknownBatch();
+        return _batches[batchId];
+    }
+
+    function batchCount() external view returns (uint256) {
+        return _batches.length;
+    }
+
+    function getClaim(uint256 claimId) external view returns (Claim memory) {
+        return _claim(claimId);
+    }
+
+    function claimCount() external view returns (uint256) {
+        return _claims.length;
+    }
+
     /// @notice Double-hashed leaf, so a leaf can never be mistaken for an inner node.
     function leafOf(bytes32 sourceId, uint32 index, bytes32 textHash) public pure returns (bytes32) {
         return keccak256(bytes.concat(keccak256(abi.encode(sourceId, index, textHash))));
+    }
+
+    /// @notice Leaf of one paid-for receipt under a receiptsRoot (the root itself is built off-chain).
+    function readLeafOf(bytes32 receiptDigest, uint32 passages) public pure returns (bytes32) {
+        return keccak256(bytes.concat(keccak256(abi.encode(receiptDigest, passages))));
+    }
+
+    /// @notice Leaf of one citation inside a batch.
+    function batchLeafOf(address payer, bytes32 answerId, bytes32 sourceId, uint32 index, bytes32 textHash) public pure returns (bytes32) {
+        return keccak256(bytes.concat(keccak256(abi.encode(payer, answerId, sourceId, index, textHash))));
     }
 
     function verifyPassage(bytes32 sourceId, uint32 index, bytes32 textHash, bytes32[] calldata proof) external view returns (bool) {
         Source storage s = _sources[sourceId];
         if (s.owner == address(0) || index >= s.passageCount) return false;
         return _verify(proof, s.contentRoot, leafOf(sourceId, index, textHash));
+    }
+
+    /// @notice Whether a citation is in a recorded batch: its leaf proves against the batch root.
+    ///         Whether the passage itself is real is a separate check, with verifyPassage.
+    function verifyBatchCitation(uint256 batchId, bytes32 answerId, uint32 index, bytes32 textHash, bytes32[] calldata proof) external view returns (bool) {
+        if (batchId >= _batches.length) return false;
+        Batch storage b = _batches[batchId];
+        return _verify(proof, b.root, batchLeafOf(b.payer, answerId, b.sourceId, index, textHash));
     }
 
     /// @dev Sorted-pair Merkle proof (same convention as OpenZeppelin MerkleProof).

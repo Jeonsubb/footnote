@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { hashTypedData, verifyTypedData, type Hex } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
 import { leafOf, verifyProof } from "./merkle.ts";
-import { textHash } from "./text.ts";
+import { passageHash, type PassageKind } from "./content.ts";
 
 /**
  * A payer's signed acknowledgement of exactly which passages it asked a publisher for.
@@ -17,6 +17,7 @@ export interface ReceiptFields {
   indexes: number[];
   issuedAt: number; // Unix seconds
   nonce: Hex; // 32 random bytes, so two requests for the same passages in the same second are two receipts
+  readPrice: bigint; // price per passage read the payer agreed to (0 when reading is free); design 004, review change 5
 }
 
 const TYPES = {
@@ -27,6 +28,7 @@ const TYPES = {
     { name: "indexes", type: "uint32[]" },
     { name: "issuedAt", type: "uint64" },
     { name: "nonce", type: "bytes32" },
+    { name: "readPrice", type: "uint64" },
   ],
 } as const;
 
@@ -40,7 +42,7 @@ export function receiptTypedData(f: ReceiptFields) {
     domain: { name: "Footnote", version: "1", chainId: f.chainId, verifyingContract: f.ledger },
     types: TYPES,
     primaryType: "AccessReceipt" as const,
-    message: { sourceId: f.sourceId, contentRoot: f.contentRoot, payer: f.payer, indexes: normalizeIndexes(f.indexes), issuedAt: BigInt(f.issuedAt), nonce: f.nonce },
+    message: { sourceId: f.sourceId, contentRoot: f.contentRoot, payer: f.payer, indexes: normalizeIndexes(f.indexes), issuedAt: BigInt(f.issuedAt), nonce: f.nonce, readPrice: f.readPrice },
   };
 }
 
@@ -68,6 +70,8 @@ export interface ServedPassage {
   url: string;
   text: string;
   proof: Hex[];
+  kind: PassageKind;
+  loc?: string;
 }
 
 /**
@@ -85,8 +89,11 @@ export function keepVerified(reply: unknown, signed: number[], sourceId: Hex, co
       const s = x as Partial<ServedPassage>;
       if (s.sourceId !== sourceId || !Number.isInteger(s.index) || !wanted.has(s.index!) || out.has(s.index!) || typeof s.text !== "string") continue;
       if (!Array.isArray(s.proof) || !s.proof.every(isBytes32)) continue;
-      if (!verifyProof(s.proof, contentRoot, leafOf(sourceId, s.index!, textHash(s.text)))) continue;
-      out.set(s.index!, { sourceId, index: s.index!, doc: String(s.doc ?? ""), url: String(s.url ?? ""), text: s.text, proof: s.proof });
+      // the kind is part of the hash: a passage served under another kind than it was registered with does not prove
+      const kind: PassageKind = s.kind === "code" || s.kind === "transcript" || s.kind === "data" ? s.kind : "text";
+      if (!verifyProof(s.proof, contentRoot, leafOf(sourceId, s.index!, passageHash(kind, s.text)))) continue;
+      const loc = typeof s.loc === "string" ? s.loc.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 40) : undefined;
+      out.set(s.index!, { sourceId, index: s.index!, doc: String(s.doc ?? "").slice(0, 120), url: String(s.url ?? "").slice(0, 300), text: s.text, proof: s.proof, kind, ...(loc ? { loc } : {}) });
     } catch {
       /* skip this entry */
     }

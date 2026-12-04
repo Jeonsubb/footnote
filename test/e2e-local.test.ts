@@ -11,6 +11,7 @@ import { join } from "node:path";
 const anvilBin = [process.env.ANVIL_BIN, join(homedir(), ".foundry/bin/anvil"), "anvil"].find((b) => b && (b === "anvil" ? spawnSync("anvil", ["--version"]).status === 0 : existsSync(b)));
 const RPC_PORT = 47990;
 const skip = !anvilBin && "anvil not installed";
+const MIN_BOND = 10n ** 16n;
 
 let anvil: ChildProcess | undefined;
 let varDir = "";
@@ -23,10 +24,10 @@ before(async () => {
   varDir = mkdtempSync(join(tmpdir(), "footnote-e2e-"));
   Object.assign(process.env, {
     FOOTNOTE_VAR_DIR: varDir, RPC_URL: `http://127.0.0.1:${RPC_PORT}`, CHAIN_ID: "133", HSP_MODE: "sim", ANTHROPIC_API_KEY: "",
-    SIM_PORT: "47991", PUBLISHER_PORT: "47992", PUBLISHER_URL_OVERRIDE: "http://127.0.0.1:47992", OPERATOR_TOKEN: "", TRUSTED_SOURCE_IDS: "", SIM_AUTH_VALIDITY_S: "3000", PAYER_GATEWAY_FOLLOW_S: "0",
+    SIM_PORT: "47991", PUBLISHER_PORT: "47992", PUBLISHER_URL_OVERRIDE: "http://127.0.0.1:47992", OPERATOR_TOKEN: "", TRUSTED_SOURCE_IDS: "", TRUSTED_SOURCES: "", SIM_AUTH_VALIDITY_S: "3000", PAYER_GATEWAY_FOLLOW_S: "0", PAYER_RECORD_MODE: "each", HSP_OPERATOR_CONFIRMED: "", PUBLISHER_FETCH_ALLOW_HOSTS: "127.0.0.1", PUBLISHER_CLAIM_MIN_AGE_S: "0",
   });
   const { generatePrivateKey, privateKeyToAccount } = await import("viem/accounts");
-  const keyNames = ["DEPLOYER_KEY", "PAYER_KEY", "PUB1_KEY", "PUB2_KEY", "PUB3_KEY"];
+  const keyNames = ["DEPLOYER_KEY", "PAYER_KEY", "PUB1_KEY", "PUB2_KEY", "PUB3_KEY", "PUB4_KEY", "PUB5_KEY", "PUB6_KEY"];
   for (const name of keyNames) process.env[name] = generatePrivateKey(); // throwaway keys, funded below
   anvil = spawn(anvilBin, ["--port", String(RPC_PORT), "--chain-id", "133", "--silent"], { stdio: "ignore" });
   for (let i = 0; i < 50; i++) {
@@ -39,23 +40,28 @@ before(async () => {
   const { accountFromEnv, hskChain, publicClient, walletFor } = await import("../src/chain/client.ts");
   const deployer = accountFromEnv("DEPLOYER_KEY");
   const wallet = walletFor(deployer);
-  const deploy = async (abi: unknown, bytecode: string) => {
-    const hash = await wallet.deployContract({ abi: abi as never, bytecode: bytecode as `0x${string}`, account: deployer, chain: hskChain() });
+  const deploy = async (abi: unknown, bytecode: string, args: unknown[] = []) => {
+    const hash = await wallet.deployContract({ abi: abi as never, bytecode: bytecode as `0x${string}`, args: args as never, account: deployer, chain: hskChain() });
     return (await publicClient().waitForTransactionReceipt({ hash })).contractAddress!;
   };
-  process.env.LEDGER_ADDRESS = await deploy(FootnoteLedgerAbi, FootnoteLedgerBytecode);
+  process.env.LEDGER_ADDRESS = await deploy(FootnoteLedgerAbi, FootnoteLedgerBytecode, [MIN_BOND]);
   process.env.SIM_TOKEN_ADDRESS = await deploy(TestUSDCAbi, TestUSDCBytecode);
   const mint = await wallet.writeContract({ account: deployer, chain: hskChain(), address: process.env.SIM_TOKEN_ADDRESS as `0x${string}`, abi: TestUSDCAbi, functionName: "mint", args: [accountFromEnv("PAYER_KEY").address, 50_000_000n] });
   await publicClient().waitForTransactionReceipt({ hash: mint });
 
   const { PUBLISHERS } = await import("../src/shared/config.ts");
   const { loadCorpus } = await import("../src/shared/corpus.ts");
-  const { registerSource } = await import("../src/chain/ledger.ts");
+  const { minBond, registerSource } = await import("../src/chain/ledger.ts");
+  const bond = await minBond();
+  const trusted: string[] = [];
   for (const p of PUBLISHERS) {
     const corpus = loadCorpus(p.slug);
     const account = accountFromEnv(p.keyEnv);
-    await registerSource(account, { sourceId: corpus.sourceId, payTo: account.address, price: p.pricePerCitation, root: corpus.root, count: corpus.passages.length, uri: `http://127.0.0.1:47992/pub/${p.slug}` });
+    await registerSource(account, { sourceId: corpus.sourceId, payTo: account.address, price: p.pricePerCitation, readPrice: p.pricePerRead, root: corpus.root, count: corpus.passages.length, uri: `http://127.0.0.1:47992/pub/${p.slug}`, bond });
+    trusted.push(`${corpus.sourceId}@${account.address}`);
   }
+  // the trust list pins each source to the key that registered it (a deployments file on this machine must not decide it)
+  process.env.TRUSTED_SOURCES = trusted.join(",");
   const { serve } = await import("@hono/node-server");
   const { buildSimApp } = await import("../src/hsp/sim/server.ts");
   const { buildPublisherApp } = await import("../src/publisher/server.ts");
@@ -211,7 +217,7 @@ test("a source registered by a stranger is not discovered, fetched from or paid"
   const stranger = privateKeyToAccount(generatePrivateKey());
   await rpc("anvil_setBalance", [stranger.address, "0x56bc75e2d63100000"]);
   const sourceId = `0x${"be".repeat(32)}` as const;
-  await ledger.registerSource(stranger, { sourceId, payTo: stranger.address, price: 1_000_000n, root: `0x${"01".repeat(32)}`, count: 1, uri: "http://127.0.0.1:1/evil" });
+  await ledger.registerSource(stranger, { sourceId, payTo: stranger.address, price: 1_000_000n, readPrice: 0n, root: `0x${"01".repeat(32)}`, count: 1, uri: "http://127.0.0.1:1/evil", bond: MIN_BOND });
   assert.ok((await ledger.getSource(sourceId))!.active, "it is on the ledger");
   assert.ok(!(await agent.discoverPublishers(true)).some((p) => p.sourceId === sourceId));
   await assert.rejects(() => settle.prepareSettlement(sourceId), /not trusted/);
@@ -336,7 +342,7 @@ test("full text needs a signed receipt; receipts are kept, honoured once, and us
   const payerKey = chain.accountFromEnv("PAYER_KEY");
   const stranger = chain.accountFromEnv("DEPLOYER_KEY");
   const post = (body: unknown) => fetch(`${p.base}/passages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  const fields = (indexes: number[], issuedAt = Math.floor(Date.now() / 1000)) => ({ chainId: 133, ledger: process.env.LEDGER_ADDRESS as `0x${string}`, sourceId: p.sourceId, contentRoot: p.onChain.contentRoot, payer: payerKey.address, indexes, issuedAt, nonce: newReceiptNonce() });
+  const fields = (indexes: number[], issuedAt = Math.floor(Date.now() / 1000)) => ({ chainId: 133, ledger: process.env.LEDGER_ADDRESS as `0x${string}`, sourceId: p.sourceId, contentRoot: p.onChain.contentRoot, payer: payerKey.address, indexes, issuedAt, nonce: newReceiptNonce(), readPrice: p.onChain.pricePerRead });
   const send = async (f: ReturnType<typeof fields>, signer = payerKey, over: object = {}) => post({ payer: f.payer, indexes: f.indexes, issuedAt: f.issuedAt, nonce: f.nonce, signature: await signReceipt(signer, f), ...over });
   const good = fields([0, 1]);
   const first = await send(good);
@@ -356,23 +362,34 @@ test("full text needs a signed receipt; receipts are kept, honoured once, and us
   assert.equal((await post(null)).status, 400, "a body that is not an object is a bad request, not a crash");
   assert.equal((await fetch(`${p.base}/passages/0`)).status, 404, "the unsigned single-passage read is gone");
   assert.ok((await get(`${p.base}/search?k=abc&q=${encodeURIComponent(question)}`)).hits.length > 0, "a malformed k falls back to the default");
+  assert.equal((await send({ ...fields([4]), readPrice: p.onChain.pricePerRead + 10_000n })).status, 401, "a receipt signed at another read price than the registered one");
   const audit = (b: unknown) => fetch(`${p.base}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) });
-  assert.equal((await audit({ answerText: "x".repeat(30), payer: "not-an-address" })).status, 400, "an invalid payer is refused, not ignored");
+  assert.equal((await audit({ answerText: "x".repeat(30), payer: payerKey.address })).status, 400, "the older form (a text and the caller's own list) is no longer accepted");
   // asked in-process: over HTTP the server drops the connection mid-upload, which would break the next request on that socket
   const { buildPublisherApp } = await import("../src/publisher/server.ts");
   const oversized = await buildPublisherApp().request(`/pub/${p.slug}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ answerText: "x".repeat(300_000) }) });
   assert.equal(oversized.status, 413, "an oversized body is refused");
-  // the audit matches recorded passages by text, not by position
+  // an answer signed by the payer that repeats a served passage: unrecorded first, then recorded on the ledger under its id
   const passage = [...body.passages].sort((x, y) => y.text.length - x.text.length)[0]!;
   assert.ok(passage.text.length >= 20);
-  const { keccak256, stringToBytes } = await import("viem");
-  const byText = (await (await audit({ answerText: passage.text, recorded: [{ index: 9_999, textHash: keccak256(stringToBytes(passage.text)) }], payer: payerKey.address })).json()) as any;
-  assert.deepEqual(byText.reproduced, [passage.index]);
-  assert.equal(byText.ok, true, "recorded under another index but the same text still counts as recorded");
-  assert.equal(byText.passages[0].receiptDigest !== null, true);
-  const unrecorded = (await (await audit({ answerText: passage.text, recorded: [], payer: payerKey.address })).json()) as any;
+  const { answerIdOf, signAnswerId } = await import("../src/shared/answer-id.ts");
+  const { passageHash } = await import("../src/shared/content.ts");
+  const { loadCorpus, proofOf } = await import("../src/shared/corpus.ts");
+  const { ledger } = await mods();
+  const sentences = [{ text: passage.text, cites: [] }];
+  const createdAt = new Date().toISOString();
+  const id = answerIdOf("receipt audit", sentences, createdAt, payerKey.address);
+  const signed = { question: "receipt audit", sentences, createdAt, payer: payerKey.address, signature: await signAnswerId(payerKey, id) };
+  const unrecorded = (await (await audit({ answer: signed })).json()) as any;
+  assert.deepEqual(unrecorded.reproduced, [passage.index]);
   assert.equal(unrecorded.ok, false);
   assert.ok(unrecorded.unrecorded[0].preview.length < passage.text.length, "an unrecorded passage is named with a preview, not its text");
+  const corpus = loadCorpus(p.slug);
+  await ledger.recordCitations(payerKey, id, p.sourceId, [{ index: passage.index, textHash: passageHash("text", passage.text), proof: proofOf(corpus, passage.index) }], p.onChain.pricePerCitation, p.onChain.version);
+  const recorded = (await (await audit({ answer: signed })).json()) as any;
+  assert.equal(recorded.ok, true, "recorded on the ledger under the recomputed id and this payer");
+  assert.notEqual(recorded.passages[0].receiptDigest, null, "and the publisher holds the receipt it was served under");
+  assert.equal((await audit({ answer: { ...signed, signature: await signAnswerId(stranger, id) } })).status, 400, "an answer signed by someone other than the payer it names is not audited");
 });
 
 test("two prepares at once give one intent; the HTTP list shows no secrets and no order id before the report", { skip }, async () => {
@@ -703,28 +720,42 @@ test("a dispute about a transfer that is on-chain after all cannot be dismissed;
   assert.equal((await balanceOf(row.publisher.onChain.payTo)) - start, row.outstanding, "paid exactly once");
 });
 
-test("approval re-checks the ledger: a changed amount or a changed recipient is not signed for", { skip }, async () => {
+test("approval re-checks the ledger: more owed is fine, less owed or a changed recipient is not signed for", { skip }, async () => {
   const { settle, ledger, chain, agent } = await mods();
   const { PUBLISHERS } = await import("../src/shared/config.ts");
-  // more is owed by the time of approval
+  // more is owed by the time of approval: the quote is still good, and the rest stays owed (design 004, review change 13)
   const row = await oweTo("cpp-pitfalls");
+  const start = await balanceOf(row.publisher.onChain.payTo);
   const first = await settle.prepareSettlement(row.publisher.sourceId);
   await oweTo("cpp-pitfalls");
-  await assert.rejects(() => settle.approveIntent(first.id), /amount owed changed/);
-  assert.equal(settle.getIntent(first.id).state, "expired");
-  assert.equal(settle.getIntent(first.id).signature, undefined);
+  assert.equal((await settle.approveIntent(first.id)).state, "signed");
+  await settle.submitIntent(first.id);
+  assert.equal((await settle.runIntent(first.id, 60_000, 300)).state, "confirmed");
+  assert.equal((await balanceOf(row.publisher.onChain.payTo)) - start, first.amount, "exactly the quoted amount was paid");
+  const after = (await agent.ledgerRows()).find((r) => r.publisher.sourceId === row.publisher.sourceId)!;
+  assert.equal(after.outstanding, row.outstanding, "the citation recorded after the quote is still owed");
+
+  // less is owed by the time of approval (a payment was reported elsewhere): not signed for
+  const second = await settle.prepareSettlement(row.publisher.sourceId);
+  const { settlementId } = await ledger.reportPayment(chain.accountFromEnv("PAYER_KEY"), { sourceId: row.publisher.sourceId, amount: second.amount, paymentRequestId: `ELSEWHERE-${Date.now()}`, settleTx: `0x${"22".repeat(32)}`, settleChainId: 133 });
+  await assert.rejects(() => settle.approveIntent(second.id), /amount owed changed/);
+  assert.equal(settle.getIntent(second.id).state, "expired");
+  assert.equal(settle.getIntent(second.id).signature, undefined);
+  // the publisher finds no such order and rejects the report: the amount is owed again
+  const rejected = (await (await fetch(`${row.publisher.base}/confirm`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ settlementId }) })).json()) as { outcome: string };
+  assert.equal(rejected.outcome, "rejected");
 
   // the publisher's payTo on the ledger changes between the quote and the approval
-  const second = await settle.prepareSettlement(row.publisher.sourceId);
+  const third = await settle.prepareSettlement(row.publisher.sourceId);
   const src = (await ledger.getSource(row.publisher.sourceId))!;
   const publisherKey = chain.accountFromEnv(PUBLISHERS.find((p) => p.slug === "cpp-pitfalls")!.keyEnv);
   const elsewhere = chain.accountFromEnv("DEPLOYER_KEY").address;
-  const same = { sourceId: row.publisher.sourceId, price: src.pricePerCitation, root: src.contentRoot, count: src.passageCount, active: true, uri: src.uri };
+  const same = { sourceId: row.publisher.sourceId, price: src.pricePerCitation, readPrice: src.pricePerRead, root: src.contentRoot, count: src.passageCount, active: true, uri: src.uri };
   await ledger.updateSource(publisherKey, { ...same, payTo: elsewhere });
   try {
-    await assert.rejects(() => settle.approveIntent(second.id), /recipient on the ledger changed/);
-    assert.equal(settle.getIntent(second.id).state, "expired");
-    assert.equal(settle.getIntent(second.id).signature, undefined, "nothing was signed");
+    await assert.rejects(() => settle.approveIntent(third.id), /recipient on the ledger changed/);
+    assert.equal(settle.getIntent(third.id).state, "expired");
+    assert.equal(settle.getIntent(third.id).signature, undefined, "nothing was signed");
   } finally {
     await ledger.updateSource(publisherKey, { ...same, payTo: src.payTo });
     await agent.discoverPublishers(true);
@@ -806,18 +837,28 @@ test("the audit reads what was recorded from the ledger under an answer id it re
     assert.equal(r.ok, true);
   }
   assert.ok(audits.some((r) => r.passages.some((p: any) => p.recorded && p.issuedAt !== null)), "a reproduced passage is recorded on-chain and signed for");
-  // the same sentences under another time are another answer: nothing is recorded for it, whatever the caller claims
+  // the same sentences under another time are another answer: nothing is recorded for it under this payer
   const p = pubs.find((x) => audits.find((r) => r.slug === x.slug)!.passages.some((q: any) => q.recorded))!;
+  const { answerIdOf, signAnswerId } = await import("../src/shared/answer-id.ts");
+  const { chain } = await mods();
+  const payerKey = chain.accountFromEnv("PAYER_KEY");
   const post = (body: unknown) => fetch(`${p.base}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: (await r.json()) as any }));
   const sentences = a.sentences.map((s) => ({ text: s.text, cites: s.cites }));
-  const other = await post({ answer: { question: a.question, sentences, createdAt: "2020-01-01T00:00:00.000Z" }, recorded: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], payer: a.payer });
+  const createdAt = "2020-01-01T00:00:00.000Z";
+  const otherId = answerIdOf(a.question, sentences, createdAt, a.payer);
+  const other = await post({ answer: { question: a.question, sentences, createdAt, payer: a.payer, signature: await signAnswerId(payerKey, otherId) } });
   assert.equal(other.status, 200);
   assert.equal(other.body.basis, "ledger");
+  assert.equal(other.body.answerId, otherId);
   assert.notEqual(other.body.answerId, a.id);
-  assert.equal(other.body.payer, null);
-  assert.equal(other.body.ok, false, "passages reproduced without a ledger record are reported, the caller's list is ignored");
+  assert.equal(other.body.ok, false, "passages reproduced without a ledger record under that id are reported");
   assert.ok(other.body.unrecorded.length > 0);
-  assert.equal((await post({ answer: { question: a.question, sentences: [{ text: "x" }], createdAt: a.createdAt } })).status, 400, "a malformed answer is refused");
+  // the payer is part of the id: the published answer cannot be pinned on another address
+  const stranger = chain.accountFromEnv("DEPLOYER_KEY");
+  const pinned = await post({ answer: { question: a.question, sentences, createdAt: a.createdAt, payer: stranger.address, signature: a.signature } });
+  assert.equal(pinned.status, 400, "the payer's signature does not cover the same answer under another payer");
+  assert.equal((await post({ answer: { question: a.question, sentences: [{ text: "x" }], createdAt: a.createdAt, payer: a.payer, signature: a.signature } })).status, 400, "a malformed answer is refused");
+  assert.equal((await post({ answer: { question: a.question, sentences, createdAt: a.createdAt, payer: a.payer } })).status, 400, "an answer without the payer's signature is refused");
 });
 
 test("the sweeper carries a submitted payment to the end without anyone asking", { skip }, async () => {
@@ -856,12 +897,12 @@ test("request limits, content that is not the registered version, and two confir
   const pub = (await agent.discoverPublishers(true)).find((x) => x.slug === slug)!;
   const src = (await ledger.getSource(pub.sourceId))!;
   const key = chain.accountFromEnv(PUBLISHERS.find((x) => x.slug === slug)!.keyEnv);
-  const same = { sourceId: pub.sourceId, payTo: src.payTo, price: src.pricePerCitation, count: src.passageCount, active: true, uri: src.uri };
+  const same = { sourceId: pub.sourceId, payTo: src.payTo, price: src.pricePerCitation, readPrice: src.pricePerRead, count: src.passageCount, active: true, uri: src.uri };
   await ledger.updateSource(key, { ...same, root: `0x${"12".repeat(32)}` });
   process.env.PUBLISHER_ROOT_CACHE_S = "0";
   try {
     const payer = chain.accountFromEnv("PAYER_KEY");
-    const f = { chainId: 133, ledger: process.env.LEDGER_ADDRESS as `0x${string}`, sourceId: pub.sourceId, contentRoot: src.contentRoot, payer: payer.address, indexes: [0], issuedAt: Math.floor(Date.now() / 1000), nonce: newReceiptNonce() };
+    const f = { chainId: 133, ledger: process.env.LEDGER_ADDRESS as `0x${string}`, sourceId: pub.sourceId, contentRoot: src.contentRoot, payer: payer.address, indexes: [0], issuedAt: Math.floor(Date.now() / 1000), nonce: newReceiptNonce(), readPrice: src.pricePerRead };
     const res = await fetch(`${pub.base}/passages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ payer: f.payer, indexes: f.indexes, issuedAt: f.issuedAt, nonce: f.nonce, signature: await signReceipt(payer, f) }) });
     assert.equal(res.status, 409);
     assert.match(((await res.json()) as { error: string }).error, /not the version registered/);
@@ -959,7 +1000,7 @@ test("a released payment that the publisher then rejects blocks again before any
 test("the audit finds a reproduced passage that was not recorded next to one that was", { skip }, async () => {
   const { agent, ledger, chain } = await mods();
   const { loadCorpus, proofOf } = await import("../src/shared/corpus.ts");
-  const { answerIdOf } = await import("../src/shared/answer-id.ts");
+  const { answerIdOf, signAnswerId } = await import("../src/shared/answer-id.ts");
   const corpus = loadCorpus("cpp-pitfalls");
   const long = corpus.passages.filter((p) => p.text.length >= 25);
   const [cited, used] = [long[0]!, long[1]!];
@@ -967,12 +1008,13 @@ test("the audit finds a reproduced passage that was not recorded next to one tha
   const question = "audit test";
   const sentences = [{ text: `${cited.text}.`, cites: [{ pid: "P1", quote: cited.text.slice(0, 10) }] }, { text: `${used.text}.`, cites: [] }];
   const createdAt = new Date().toISOString();
-  const id = answerIdOf(question, sentences, createdAt);
-  const onChain = (await ledger.getSource(corpus.sourceId))!;
   const payer = chain.accountFromEnv("PAYER_KEY");
+  const id = answerIdOf(question, sentences, createdAt, payer.address);
+  const signature = await signAnswerId(payer, id);
+  const onChain = (await ledger.getSource(corpus.sourceId))!;
   await ledger.recordCitations(payer, id, corpus.sourceId, [{ index: cited.index, textHash: cited.textHash, proof: proofOf(corpus, cited.index) }], onChain.pricePerCitation, onChain.version);
   const pub = (await agent.discoverPublishers()).find((p) => p.sourceId === corpus.sourceId)!;
-  const res = await fetch(`${pub.base}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ answer: { question, sentences, createdAt } }) });
+  const res = await fetch(`${pub.base}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ answer: { question, sentences, createdAt, payer: payer.address, signature } }) });
   const body = (await res.json()) as any;
   assert.equal(body.basis, "ledger");
   assert.equal(body.answerId, id);
@@ -983,7 +1025,7 @@ test("the audit finds a reproduced passage that was not recorded next to one tha
   assert.deepEqual(body.unrecorded.map((u: any) => u.index), [used.index]);
   assert.equal(body.recorded, 1);
   // a text longer than the audit compares is refused
-  const tooLong = await fetch(`${pub.base}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ answer: { question, sentences: Array.from({ length: 10 }, () => ({ text: "가".repeat(3000), cites: [] })), createdAt } }) });
+  const tooLong = await fetch(`${pub.base}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ answer: { question, sentences: Array.from({ length: 10 }, () => ({ text: "가".repeat(3000), cites: [] })), createdAt, payer: payer.address, signature } }) });
   assert.equal(tooLong.status, 400);
 });
 
@@ -1055,7 +1097,7 @@ test("a draft that uses unpaid text is published without it, and the publisher's
   // the publisher, from the published answer alone, arrives at the same id and finds everything it sees repeated recorded
   const audits = (await agent.auditAnswer(a.id)) as any[];
   for (const r of audits) {
-    assert.equal(r.basis, "ledger");
+    assert.equal(r.basis, "ledger", JSON.stringify(r).slice(0, 300));
     assert.equal(r.answerIdMatches, true);
     assert.equal(r.ok, true, `${r.slug}: ${JSON.stringify(r.unrecorded)}`);
   }
@@ -1065,7 +1107,11 @@ test("a draft that uses unpaid text is published without it, and the publisher's
   // and had the copied sentence been published, the same audit would have caught it
   const pubs = await agent.discoverPublishers();
   const pub = pubs.find((p) => p.slug === three!.slug)!;
-  const res = await fetch(`${pub.base}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ answer: { question, sentences: [{ text: three!.text.replace(/다\.?$/u, "습니다."), cites: [] }], createdAt: a.createdAt } }) });
+  const { answerIdOf, signAnswerId } = await import("../src/shared/answer-id.ts");
+  const { chain } = await mods();
+  const copied = [{ text: three!.text.replace(/다\.?$/u, "습니다."), cites: [] }];
+  const copiedId = answerIdOf(question, copied, a.createdAt, a.payer);
+  const res = await fetch(`${pub.base}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ answer: { question, sentences: copied, createdAt: a.createdAt, payer: a.payer, signature: await signAnswerId(chain.accountFromEnv("PAYER_KEY"), copiedId) } }) });
   const flagged = (await res.json()) as any;
   assert.ok(flagged.reproduced.includes(three!.index));
   assert.equal(flagged.ok, false);

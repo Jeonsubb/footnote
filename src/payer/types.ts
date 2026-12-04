@@ -1,4 +1,5 @@
 import type { Hex } from "viem";
+import type { PassageKind } from "../shared/content.ts";
 
 /** A passage offered by a publisher agent, with everything needed to prove it. */
 export interface Candidate {
@@ -13,6 +14,8 @@ export interface Candidate {
   proof: Hex[];
   score: number;
   pricePerCitation: bigint;
+  kind?: PassageKind; // text when absent
+  loc?: string;
 }
 
 export interface DraftSentence {
@@ -37,6 +40,8 @@ export interface CheckedCitation {
   passage: string;
   quote: string;
   sentence: number; // index into the answer's sentences
+  kind?: PassageKind; // absent on answers written before content kinds
+  loc?: string;
   proofOk: boolean; // passage is in the content root registered on-chain
   quoteOk: boolean; // quote appears verbatim in the passage
   supportOk: boolean; // the passage supports the sentence
@@ -55,6 +60,11 @@ export interface SourceCharge {
   amount: bigint;
   recordTx?: Hex;
   error?: string;
+  /** How it is recorded: one transaction for this answer, or queued and written in a batch (design 004, A3). */
+  mode?: "each" | "batch" | "claim";
+  queued?: boolean; // waiting in the batch queue
+  batch?: { id: number; tx: Hex; root: Hex }; // the batch that recorded it
+  claimId?: number; // recorded by accepting a publisher's claim
 }
 
 /** One signed receipt: which passages the payer asked a publisher for. The publisher holds the signature. */
@@ -110,6 +120,10 @@ export interface AnswerRecord {
   leftOut?: LeftOut[];
   total: bigint;
   payer: Hex;
+  /** The payer's signature over the answer id (design 004, review change 1). Absent on answers written before it. */
+  signature?: Hex;
+  /** Passages read from publishers that charge for reading, queued for the reads record. */
+  reads?: { slug: string; publisher: string; sourceId: Hex; passages: number; readPrice: bigint; amount: bigint; receipt: Hex }[];
 }
 
 export interface SettlementRecord {

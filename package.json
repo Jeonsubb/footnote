@@ -19,7 +19,11 @@
     "payer": "tsx src/payer/server.ts",
     "e2e": "tsx scripts/e2e.ts",
     "hsp:probe": "tsx scripts/hsp-probe.ts",
-    "hsp:drift": "tsx scripts/hsp-drift.ts"
+    "hsp:drift": "tsx scripts/hsp-drift.ts",
+    "publisher": "tsx scripts/publisher.ts",
+    "mcp": "tsx src/mcp/stdio.ts",
+    "eval": "tsx scripts/eval.ts",
+    "eval:build": "tsx scripts/eval-build.ts"
   },
   "dependencies": {
     "@hono/node-server": "^1.13.7",

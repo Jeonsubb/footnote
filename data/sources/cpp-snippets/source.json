@@ -1,0 +1,3 @@
+{ "name": "C++ 코드 조각", "site": "https://example.org/cpp-snippets", "note": "Sample publisher. The code was written for this demo and is not a real repository.",
+  "docs": { "gcd_lcm": { "title": "gcd, lcm 함수", "url": "https://example.org/cpp-snippets/gcd_lcm.cpp" },
+            "periods": { "title": "신호등 주기 예제", "url": "https://example.org/cpp-snippets/periods.cpp" } } }

@@ -11,8 +11,8 @@ const wallet = walletFor(deployer);
 const pc = publicClient();
 console.log(`chain ${settings.chainId()}  deployer ${deployer.address}  balance ${formatEther(await pc.getBalance({ address: deployer.address }))} HSK`);
 
-async function deploy(name: string, abi: unknown, bytecode: string) {
-  const hash = await wallet.deployContract({ abi: abi as never, bytecode: bytecode as `0x${string}`, account: deployer, chain: hskChain() });
+async function deploy(name: string, abi: unknown, bytecode: string, args: unknown[] = []) {
+  const hash = await wallet.deployContract({ abi: abi as never, bytecode: bytecode as `0x${string}`, args: args as never, account: deployer, chain: hskChain() });
   const r = await pc.waitForTransactionReceipt({ hash, timeout: 120_000 });
   if (r.status !== "success" || !r.contractAddress) throw new Error(`${name} deployment failed: ${hash}`);
   console.log(`${name} ${r.contractAddress}  tx ${hash}  gas ${r.gasUsed}`);
@@ -24,7 +24,7 @@ const record: Record<string, unknown> = existsSync(file) ? JSON.parse(readFileSy
 const force = process.argv.includes("--force");
 
 if (!envOpt("LEDGER_ADDRESS") || force) {
-  const d = await deploy("FootnoteLedger", FootnoteLedgerAbi, FootnoteLedgerBytecode);
+  const d = await deploy("FootnoteLedger", FootnoteLedgerAbi, FootnoteLedgerBytecode, [BigInt(envOpt("LEDGER_MIN_BOND") ?? "10000000000000000")]); // minBond in wei, default 0.01 HSK
   record.FootnoteLedger = d;
   writeEnv({ LEDGER_ADDRESS: d.address });
 } else console.log(`FootnoteLedger already at ${envOpt("LEDGER_ADDRESS")}`);

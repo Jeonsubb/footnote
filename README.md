@@ -114,7 +114,7 @@ HSK Chain mainnet (chain id 177), deployed 2026-12-04 for the demo day:
 |---|---|
 | FootnoteLedger | [`0xff613d2486b48d122d5db72ccca38f37555101b4`](https://hashkey.blockscout.com/address/0xff613d2486b48d122d5db72ccca38f37555101b4) |
 
-The three demo publishers are registered there too. The live demo and its seven HSP payments use the testnet ledger below.
+The three demo publishers are registered there too. The live demo and its nine HSP payments use the testnet ledger below.
 
 HSK Chain testnet (chain id 133):
 
@@ -126,6 +126,56 @@ HSK Chain testnet (chain id 133):
 Payments settle on Ethereum Sepolia in Circle's test USDC (`0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238`), the token the organisers name for payment testing; the gateway executes the transfer and the ledger on HSK Chain records the report and the confirmation.
 
 Three publishers are registered for the demo. One is a real post from the project owner's blog (jeonsubb.com), adapted by him. The other two are sample publishers whose text was written for this demo; they are labelled as samples in the UI.
+
+## Version 2 (design 004): beyond the demo
+
+Built on 2026-12-04 after the submission, following [design 004](docs/designs/004-beyond-the-demo.md) and its
+[fresh review](docs/designs/reviews/004-round1.md). It runs **beside** the v1 demo, at `http://43.200.46.88/v2/`,
+with its own ledger, keys and state, against the HSP simulator. The v1 demo and its nine real HSP payments are untouched.
+
+| | |
+|---|---|
+| FootnoteLedger v2, HSK Chain testnet | `0x59f36287ae760946a787c6a5d3c2d1e270ee58ba` |
+| Test token for the simulator | `0x4dca8647b7d32478f1f16de93d7db8d22fce17a0` |
+
+What it adds:
+
+- **Other kinds of content.** Besides prose: source code (split into functions or blocks), transcripts (cues with
+  time ranges), and data (one CSV row per passage). The kind is part of the passage hash, so the check that applies
+  cannot be switched. "Quoted word for word" ignores formatting for code; for data, every number a sentence states
+  must be in a row it cites. Three sample publishers show it: a lecture transcript, C++ snippets and a table of
+  Euclid step counts computed by a script.
+- **Paying for reading.** A publisher can set a price per passage read. The price is part of the signed access
+  receipt; reads are recorded on the ledger in one record per flush, with the list of receipts it pays for
+  published, and the publisher's agent checks that list against the receipts it holds. The agent caps the read
+  price and its reading budget per question.
+- **Batched records.** With `PAYER_RECORD_MODE=batch`, citations are written as one ledger record per source and
+  batch instead of one per answer: about 2,700 gas per citation instead of about 46,000 (see
+  [004-gas.md](docs/designs/reviews/004-gas.md)). The batch file with every leaf and passage proof is public, and the
+  publisher's agent checks each batch against the root on the ledger.
+- **Payer-bound answers.** The answer id includes the payer, the payer signs it, and citations are keyed by payer
+  on the ledger, so nobody can block or misattribute another agent's records.
+- **Claims.** When an audit finds a passage the answer used without recording it, the publisher can file a claim
+  on the ledger (it needs the payer's signature over the answer). The payer's operator accepts (recorded at the
+  claim's stored price) or refutes with a reason on the ledger. A passage already in a batch is never paid twice.
+- **Open registration with a bond.** Anyone can register a source by locking a bond (returned seven days after
+  retiring it). The agent still reads only from its trust list, which now pins each source's owner.
+- **One approval for many payments.** "Pay everything owed" prepares one payment per publisher; the person sees
+  every recipient and amount in one list and approves and submits it once. Each payment is still checked, signed
+  and followed on its own.
+- **MCP server.** Any MCP client (Claude Desktop, Claude Code, …) can ask Footnote, read answers and receipts, list
+  publishers and request audits: `npm run mcp` (stdio) or `POST /mcp`. No tool moves money. See [docs/mcp.md](docs/mcp.md).
+- **Publisher onboarding.** `npm run publisher -- init|add|build|register` turns local files, a web page or a whole
+  RSS feed (Tistory, Velog, WordPress) into passages, prints the root and registers it with the bond.
+- **A measured false-charge rate.** [docs/eval/2026-12-04.md](docs/eval/2026-12-04.md): on 166 fixed cases (42 that
+  should be charged, 124 that should not, every negative quoting its passage word for word so only the support check
+  can stop it), 0 of 124 were charged (95% interval 0 to 3.0%) and 0 of 42 were missed (0 to 8.4%). The cases are
+  built from the sample sources and are harder than random traffic in one way (changed numbers) and easier in
+  another (other-passage negatives avoid neighbouring passages); see the report.
+- **Paraphrase in the audit**, labelled as the publisher's own finding and never charged.
+
+Still not done: paying for training (not attributable per answer), open discovery of unknown publishers, slashing
+bonds, an arbiter for claims, and real USDC (needs HSP production).
 
 ## Run it
 
@@ -195,7 +245,7 @@ ops/               nginx and systemd files for the demo server
 - There is no dispute process beyond what the ledger records: reject, re-pay, or the publisher taking a rejection back.
 - The gateway converts the USD price to the token at its own rate, so the signed token amount can be slightly above the debt (60013 units for 0.06 USD in the first payment). The agent accepts a bounded amount above the debt and credits the ledger with the debt.
 - The operator who approves payments is trusted. In this demo that role is held by the team.
-- The ledger gives an answer id to whoever records under it first. The agent checks that the id is free before recording, but a stranger who wins the race for one answer can make that answer's records fail; the audit then names the other address. Closing this needs citations keyed by payer on the ledger.
+- In v1 the ledger gives an answer id to whoever records under it first, so a stranger who wins the race for one answer can make that answer's records fail. v2 keys citations by payer and binds the payer into the id.
 - About fifteen minutes after the HSP QA gateway reports a payment as `payment-safe`, it answers error 30001 when asked about it again. The payment page shows the last status it gave.
 
 ## License

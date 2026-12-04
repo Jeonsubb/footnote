@@ -1,0 +1,14 @@
+{
+  "chainId": 133,
+  "deployer": "0x826a8a1B7613EC746d70eD3A5442F39Ff20B5f81",
+  "FootnoteLedger": {
+    "address": "0x59f36287ae760946a787c6a5d3c2d1e270ee58ba",
+    "tx": "0x193bf77f7c350d4196997b8fcd763aaeadc8a055eb6607ae8da99276184844dd",
+    "block": 36602858
+  },
+  "TestUSDC": {
+    "address": "0x4dca8647b7d32478f1f16de93d7db8d22fce17a0",
+    "tx": "0x788ae1dda4ced1651b99394cf179c76f640b3b0f43f59c0b7c1cee3595be0500",
+    "block": 36602860
+  }
+}
